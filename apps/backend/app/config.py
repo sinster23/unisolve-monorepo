@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     cses_username: str | None = None
     cses_password: SecretStr | None = None
     codeforces_username: str | None = None
+    codechef_username: str | None = None
     # GeeksforGeeks: either a raw browser cookie string (gfg_cookie), or
     # gfg_username + gfg_password. The cookie wins when both are set.
     gfg_cookie: SecretStr | None = None
