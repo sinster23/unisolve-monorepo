@@ -3,7 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # apps/backend/app/config.py -> repository root
@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     github_token: SecretStr | None = None
     github_username: str | None = None
     github_gist_id: str | None = None
+    github_gist_name: str = "developer-profile-aggregator:snapshots"
     codechef_username: str | None = None
     # GeeksforGeeks: either a raw browser cookie string (gfg_cookie), or
     # gfg_username + gfg_password. The cookie wins when both are set.
@@ -37,6 +38,7 @@ class Settings(BaseSettings):
     gfg_concurrency: int = 32  # max in-flight requests to GFG
     gfg_utc_offset_minutes: int = 330  # GFG's "subtime" strings are IST (UTC+5:30)
     request_timeout: float = 15.0
+    data_refresh_interval_hours: float = Field(default=24.0, gt=0)
 
     @property
     def has_leetcode_credentials(self) -> bool:

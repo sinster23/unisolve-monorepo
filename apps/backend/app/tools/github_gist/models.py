@@ -1,6 +1,6 @@
 """Models for GitHub's Gist REST API."""
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 
 class _GitHub(BaseModel):
@@ -20,4 +20,5 @@ class Gist(_GitHub):
     description: str | None = None
     public: bool
     html_url: str
+    created_at: AwareDatetime | None = None
     files: dict[str, GistFile]

@@ -15,6 +15,7 @@ from app.tools.github_gist.exceptions import (
 from app.tools.github_gist.models import Gist
 
 BASE_URL = "https://api.github.com"
+RAW_HOST = "gist.githubusercontent.com"
 _HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -66,13 +67,16 @@ class GitHubGistClient:
         path: str,
         *,
         json: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        params: Mapping[str, Any] | None = None,
+        expect_list: bool = False,
+    ) -> Any:
         try:
             response = await self._http.request(
                 method,
                 path,
                 headers={"Authorization": f"Bearer {self._token()}"},
                 json=json,
+                params=params,
             )
         except httpx.TimeoutException as exc:
             raise RequestError("GitHub Gist request timed out.") from exc
@@ -94,6 +98,10 @@ class GitHubGistClient:
             payload = response.json()
         except ValueError as exc:
             raise ResponseParsingError("GitHub Gist response was not valid JSON.") from exc
+        if expect_list:
+            if not isinstance(payload, list):
+                raise ResponseParsingError("GitHub Gist response was not a JSON array.")
+            return payload
         if not isinstance(payload, dict):
             raise ResponseParsingError("GitHub Gist response was not a JSON object.")
         return payload
@@ -101,6 +109,14 @@ class GitHubGistClient:
     async def get(self, gist_id: str | None = None) -> Gist:
         gist_id = self._resolve_gist_id(gist_id)
         return self._parse_gist(await self._request("GET", f"/gists/{gist_id}"))
+    
+    async def list_gists(self, page: int = 1, per_page: int = 100) -> list[Gist]:
+        """One page of the token owner's Gists (newest-updated first). File contents are
+        not included in listings; use `get` for those."""
+        payload = await self._request(
+            "GET", "/gists", params={"page": page, "per_page": per_page}, expect_list=True
+        )
+        return [self._parse_gist(item) for item in payload]
 
     async def create(
         self,
@@ -147,6 +163,32 @@ class GitHubGistClient:
     async def delete(self, gist_id: str | None = None) -> None:
         gist_id = self._resolve_gist_id(gist_id)
         await self._request("DELETE", f"/gists/{gist_id}")
+
+    async def fetch_raw(self, raw_url: str) -> str:
+        """Download a file's full text from its `raw_url` (used for truncated files).
+
+        Only https://gist.githubusercontent.com is allowed. The Authorization header
+        is added per request in `_request`, never as a default header, so it is not
+        sent here. Redirects are not followed.
+        """
+        try:
+            url = httpx.URL(raw_url)
+        except httpx.InvalidURL as exc:
+            raise RequestError("Invalid raw Gist URL.") from exc
+        if url.scheme != "https" or url.host != RAW_HOST:
+            raise RequestError(f"Refusing to fetch raw content from host '{url.host}'.")
+        try:
+            response = await self._http.get(url)
+        except httpx.TimeoutException as exc:
+            raise RequestError("Raw Gist request timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise RequestError(f"Raw Gist request failed ({type(exc).__name__}).") from exc
+        if response.status_code >= 400:
+            raise RequestError(
+                f"Raw Gist returned HTTP {response.status_code}.",
+                status_code=response.status_code,
+            )
+        return response.text
 
     @staticmethod
     def _parse_gist(payload: dict[str, Any]) -> Gist:
