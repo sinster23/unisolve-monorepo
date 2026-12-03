@@ -1,0 +1,40 @@
+meta {
+  name: Refresh configured platform
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/api/refresh/{{platform}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  Accept: application/json
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("returns 200", () => {
+    expect(res.status).to.equal(200);
+  });
+  
+  test("returns the stored snapshot object", () => {
+    expect(res.body.snapshot).to.be.an("object");
+    expect(res.body.snapshot.platform).to.be.a("string");
+  });
+  
+  test("reports whether the snapshot changed", () => {
+    expect(res.body.updated).to.be.a("boolean");
+    expect(["fresh", "refreshed", "rejected"]).to.include(res.body.status);
+    if (res.body.updated) expect(res.body.status).to.equal("refreshed");
+  });
+  
+  test("links to the platform JSON in the Gist", () => {
+    expect(res.body.file_url).to.match(/^https:\/\/gist\.github\.com\/[0-9a-fA-F]+#file-[a-z0-9_-]+-json$/);
+  });
+}

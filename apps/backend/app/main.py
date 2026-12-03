@@ -4,6 +4,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from app.api import api_router
+from app.config import get_settings
+
 app = FastAPI(
     title="Developer Profile Aggregator",
     description="Self-hosted developer profile and coding statistics API.",
@@ -12,11 +15,16 @@ app = FastAPI(
 
 # In local development, Next.js runs on port 3000 and FastAPI on port 8000.
 # In production, the frontend is served by this same FastAPI application.
+# Only origins listed in CORS_ORIGINS may call the API from a browser.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:3000", "http://localhost:3000"],
+    allow_origins=[
+        origin.strip()
+        for origin in get_settings().cors_origins.split(",")
+        if origin.strip()
+    ],
     allow_credentials=False,
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
@@ -24,6 +32,9 @@ app.add_middleware(
 @app.get("/api/health", tags=["health"])
 async def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+app.include_router(api_router)
 
 
 # apps/backend/app/main.py -> repository root/apps/frontend/out

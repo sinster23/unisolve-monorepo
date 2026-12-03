@@ -1,0 +1,30 @@
+meta {
+  name: Health check
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/health
+  body: none
+  auth: inherit
+}
+
+headers {
+  Accept: application/json
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("returns 200", () => {
+    expect(res.status).to.equal(200);
+  });
+  
+  test("body reports ok", () => {
+    expect(res.body).to.be.an("object");
+    expect(res.body.status).to.equal("ok");
+  });
+}

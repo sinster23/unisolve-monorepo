@@ -106,6 +106,11 @@ class GistStore:
         """The resolved Gist ID once known (after the first operation), else None."""
         return self._gist_id
 
+    async def gist_url(self) -> str | None:
+        """Public HTML URL of the snapshot Gist, or None if none exists. Never creates."""
+        gist_id = await self._resolve(create=False)
+        return f"https://gist.github.com/{gist_id}" if gist_id else None
+
     async def __aenter__(self) -> "GistStore":
         return self
 
