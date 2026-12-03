@@ -83,6 +83,12 @@ The backend API has a Bruno collection with smoke and contract tests. See
 [bruno/README.md](bruno/README.md) for setup, environments and the
 `bru run bruno --env Local` command.
 
+## Platform credentials
+
+Copy `.env.example` to `.env` at the repository root and configure the platforms you use.
+
+- **NeetCode (`NEETCODE_REFRESH_TOKEN`):** Log in to `neetcode.io` in your browser, open Developer Tools (`F12`), and copy-paste the console snippet from [docs/neetcode-token.md](docs/neetcode-token.md) into the browser console to extract and copy your refresh token.
+
 ## Hosting
 
 The intended production model is one FastAPI application serving the frontend and API. Hosts that support Python/FastAPI can run this as one application. Vercel also documents FastAPI deployments and static frontend support; its function runtime, build configuration, duration and bundle limits must be tested and documented separately before claiming full compatibility.
