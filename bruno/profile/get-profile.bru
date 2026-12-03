@@ -1,0 +1,35 @@
+meta {
+  name: Get profile Gist link
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/profile
+  body: none
+  auth: inherit
+}
+
+headers {
+  Accept: application/json
+}
+
+tests {
+  test("returns the Gist link, or 404 before the first snapshot", () => {
+    expect([200, 404]).to.include(res.status);
+  });
+  
+  test("exposes a public Gist URL when present", () => {
+    if (res.status !== 200) return;
+    expect(res.body.gist_id).to.be.a("string").and.not.empty;
+    expect(res.body.gist_url).to.match(/^https:\/\/gist\.github\.com\/[0-9a-fA-F]+$/);
+  });
+  
+  test("lists the platforms that have env setup", () => {
+    if (res.status !== 200) return;
+    expect(res.body.configured_platforms).to.be.an("array");
+    res.body.configured_platforms.forEach((platform) => {
+      expect(platform).to.be.a("string").and.not.empty;
+    });
+  });
+}

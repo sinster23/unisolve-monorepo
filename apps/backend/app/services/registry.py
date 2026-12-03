@@ -1,24 +1,21 @@
 """Adapter registry: which platforms can be refreshed, and how to run each adapter.
 
-Adding a platform (e.g. HackerRank later) means adding one AdapterSpec here.
+Every package under app/scrapers is discovered automatically. A package is registered
+when its folder name is used as the platform key, it exports a `<Name>Scraper` class,
+and `exceptions.py` defines a `<Name>Error` base exception. `hackerrank` has neither,
+so it is skipped until implemented.
 """
 
+import importlib
+import inspect
+import pkgutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+import app.scrapers as scrapers_package
 from app.config import Settings
 from app.models.common import PlatformData
-from app.scrapers.codechef import CodeChefScraper
-from app.scrapers.codechef.exceptions import CodeChefError
-from app.scrapers.codeforces import CodeforcesScraper
-from app.scrapers.codeforces.exceptions import CodeforcesError
-from app.scrapers.cses import CSESScraper
-from app.scrapers.cses.exceptions import CSESError
-from app.scrapers.gfg import GFGScraper
-from app.scrapers.gfg.exceptions import GFGError
-from app.scrapers.leetcode import LeetCodeScraper
-from app.scrapers.leetcode.exceptions import LeetCodeError
 
 
 class Scraper(Protocol):
@@ -40,12 +37,37 @@ class AdapterSpec:
     error_types: tuple[type[Exception], ...]
 
 
-def build_registry() -> dict[str, AdapterSpec]:
-    specs = (
-        AdapterSpec("leetcode", lambda s: LeetCodeScraper(settings=s), (LeetCodeError,)),
-        AdapterSpec("codechef", lambda s: CodeChefScraper(settings=s), (CodeChefError,)),
-        AdapterSpec("codeforces", lambda s: CodeforcesScraper(settings=s), (CodeforcesError,)),
-        AdapterSpec("cses", lambda s: CSESScraper(settings=s), (CSESError,)),
-        AdapterSpec("gfg", lambda s: GFGScraper(settings=s), (GFGError,)),
+def _scraper_class(module: object) -> type | None:
+    return next(
+        (obj for name, obj in vars(module).items()
+         if inspect.isclass(obj) and name.endswith("Scraper")),
+        None,
     )
-    return {spec.key: spec for spec in specs}
+
+
+def _error_base(package: str) -> tuple[type[Exception], ...]:
+    exceptions = importlib.import_module(f"app.scrapers.{package}.exceptions")
+    return tuple(
+        obj for obj in vars(exceptions).values()
+        if inspect.isclass(obj) and obj.__base__ is Exception
+    )
+
+
+def build_registry() -> dict[str, AdapterSpec]:
+    registry: dict[str, AdapterSpec] = {}
+    for info in sorted(pkgutil.iter_modules(scrapers_package.__path__), key=lambda i: i.name):
+        if not info.ispkg:
+            continue
+        module = importlib.import_module(f"app.scrapers.{info.name}")
+        scraper = _scraper_class(module)
+        if scraper is None:
+            continue
+        error_types = _error_base(info.name)
+        if not error_types:
+            raise ImportError(
+                f"app.scrapers.{info.name}.exceptions must define a base Exception subclass"
+            )
+        registry[info.name] = AdapterSpec(
+            info.name, lambda settings, cls=scraper: cls(settings=settings), error_types
+        )
+    return registry

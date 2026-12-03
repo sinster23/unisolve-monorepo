@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     github_gist_id: str | None = None
     github_gist_name: str = "developer-profile-aggregator:snapshots"
     codechef_username: str | None = None
+    hackerrank_username: str | None = None
     # GeeksforGeeks: either a raw browser cookie string (gfg_cookie), or
     # gfg_username + gfg_password. The cookie wins when both are set.
     gfg_cookie: SecretStr | None = None
@@ -39,6 +40,8 @@ class Settings(BaseSettings):
     gfg_utc_offset_minutes: int = 330  # GFG's "subtime" strings are IST (UTC+5:30)
     request_timeout: float = 15.0
     data_refresh_interval_hours: float = Field(default=24.0, gt=0)
+    # Comma-separated browser origins allowed to call the API. No wildcard.
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     @property
     def has_leetcode_credentials(self) -> bool:
@@ -74,6 +77,32 @@ class Settings(BaseSettings):
             and self.gfg_password.get_secret_value().strip()
         )
         return has_cookie or has_login
+
+    @property
+    def has_codeforces_username(self) -> bool:
+        """True when CODEFORCES_USERNAME is set. Its API is public; there are no
+        credentials to check."""
+        return bool(self.codeforces_username and self.codeforces_username.strip())
+
+    @property
+    def has_codechef_username(self) -> bool:
+        """True when CODECHEF_USERNAME is set. Its API is public; there are no
+        credentials to check."""
+        return bool(self.codechef_username and self.codechef_username.strip())
+
+    @property
+    def has_hackerrank_username(self) -> bool:
+        """True when HACKERRANK_USERNAME is set. Its API is public; there are no
+        credentials to check."""
+        return bool(self.hackerrank_username and self.hackerrank_username.strip())
+
+    def is_platform_configured(self, platform: str) -> bool:
+        """True when the platform has a username or credentials set in the environment."""
+        username = getattr(self, f"{platform}_username", None)
+        if username and username.strip():
+            return True
+        has_credentials = getattr(self, f"has_{platform}_credentials", None)
+        return bool(has_credentials and has_credentials())
 
 
 @lru_cache

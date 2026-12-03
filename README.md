@@ -77,6 +77,12 @@ npm start
 
 Then open http://localhost:8000.
 
+## API tests (Bruno)
+
+The backend API has a Bruno collection with smoke and contract tests. See
+[bruno/README.md](bruno/README.md) for setup, environments and the
+`bru run bruno --env Local` command.
+
 ## Hosting
 
 The intended production model is one FastAPI application serving the frontend and API. Hosts that support Python/FastAPI can run this as one application. Vercel also documents FastAPI deployments and static frontend support; its function runtime, build configuration, duration and bundle limits must be tested and documented separately before claiming full compatibility.

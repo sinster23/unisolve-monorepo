@@ -1,0 +1,29 @@
+meta {
+  name: Refresh unconfigured platform
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/refresh/{{unconfiguredPlatform}}
+  body: none
+  auth: inherit
+}
+
+headers {
+  Accept: application/json
+}
+
+assert {
+  res.status: eq 409
+}
+
+tests {
+  test("returns 409", () => {
+    expect(res.status).to.equal(409);
+  });
+  
+  test("explains that the platform is not configured", () => {
+    expect(res.body.detail).to.contain("not configured");
+  });
+}

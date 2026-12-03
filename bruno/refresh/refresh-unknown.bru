@@ -1,0 +1,29 @@
+meta {
+  name: Refresh unknown platform
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/api/refresh/not-a-platform
+  body: none
+  auth: inherit
+}
+
+headers {
+  Accept: application/json
+}
+
+assert {
+  res.status: eq 404
+}
+
+tests {
+  test("returns 404", () => {
+    expect(res.status).to.equal(404);
+  });
+  
+  test("names the unsupported platform", () => {
+    expect(res.body.detail).to.contain("not-a-platform");
+  });
+}

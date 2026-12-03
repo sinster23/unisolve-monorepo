@@ -337,7 +337,7 @@ async def test_secrets_are_redacted_from_warnings(make_service, adapters, fake):
 # ---- registry ------------------------------------------------------------------------------
 def test_registry_has_the_five_implemented_adapters():
     registry = build_registry()
-    assert tuple(registry) == PLATFORMS and "hackerrank" not in registry
+    assert set(registry) == set(PLATFORMS) and "hackerrank" not in registry
     expected = {
         "leetcode": LeetCodeError, "codechef": CodeChefError, "codeforces": CodeforcesError,
         "cses": CSESError, "gfg": GFGError,
