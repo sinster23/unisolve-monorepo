@@ -33,6 +33,12 @@ class Settings(BaseSettings):
     hackerrank_username: str | None = None
     # GeeksforGeeks: either a raw browser cookie string (gfg_cookie), or
     # gfg_username + gfg_password. The cookie wins when both are set.
+    # NeetCode: a Firebase refresh token (long-lived) or ID token (~1 h). The web app
+    # keeps them in IndexedDB (firebaseLocalStorageDb -> stsTokenManager).
+    neetcode_username: str | None = None  # informational; the handle comes from getUserInfo
+    neetcode_refresh_token: SecretStr | None = None
+    neetcode_id_token: SecretStr | None = None
+    neetcode_concurrency: int = 8  # max in-flight daily-activity requests
     gfg_cookie: SecretStr | None = None
     gfg_username: str | None = None
     gfg_password: SecretStr | None = None
@@ -79,6 +85,15 @@ class Settings(BaseSettings):
         return has_cookie or has_login
 
     @property
+    def has_neetcode_credentials(self) -> bool:
+        """True when either Firebase token is present. Says nothing about validity:
+        that is only known once the token is exchanged and a call is made."""
+        return bool(
+            (self.neetcode_refresh_token is not None and self.neetcode_refresh_token.get_secret_value().strip())
+            or (self.neetcode_id_token is not None and self.neetcode_id_token.get_secret_value().strip())
+        )
+
+    @property
     def has_codeforces_username(self) -> bool:
         """True when CODEFORCES_USERNAME is set. Its API is public; there are no
         credentials to check."""
@@ -102,7 +117,9 @@ class Settings(BaseSettings):
         if username and username.strip():
             return True
         has_credentials = getattr(self, f"has_{platform}_credentials", None)
-        return bool(has_credentials and has_credentials())
+        if callable(has_credentials):  # bound method, if any adapter adds one
+            return bool(has_credentials())
+        return bool(has_credentials)  # property access already returned the value
 
 
 @lru_cache

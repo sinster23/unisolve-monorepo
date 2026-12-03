@@ -22,6 +22,8 @@ from app.scrapers.gfg import GFGScraper
 from app.scrapers.gfg.exceptions import GFGError
 from app.scrapers.leetcode import LeetCodeScraper
 from app.scrapers.leetcode.exceptions import LeetCodeError
+from app.scrapers.neetcode import NeetCodeScraper
+from app.scrapers.neetcode.exceptions import NeetCodeError
 from app.services import (
     AdapterSpec,
     RefreshService,
@@ -31,7 +33,7 @@ from app.services import (
 )
 from tests.storage.helpers import data
 
-PLATFORMS = ("leetcode", "codechef", "codeforces", "cses", "gfg")
+PLATFORMS = ("leetcode", "codechef", "codeforces", "cses", "gfg", "neetcode")
 GIST_ID = "g1"
 
 
@@ -335,12 +337,12 @@ async def test_secrets_are_redacted_from_warnings(make_service, adapters, fake):
 
 
 # ---- registry ------------------------------------------------------------------------------
-def test_registry_has_the_five_implemented_adapters():
+def test_registry_has_the_six_implemented_adapters():
     registry = build_registry()
     assert set(registry) == set(PLATFORMS) and "hackerrank" not in registry
     expected = {
         "leetcode": LeetCodeError, "codechef": CodeChefError, "codeforces": CodeforcesError,
-        "cses": CSESError, "gfg": GFGError,
+        "cses": CSESError, "gfg": GFGError, "neetcode": NeetCodeError,
     }
     for key, base in expected.items():
         assert registry[key].error_types == (base,)
@@ -350,7 +352,7 @@ async def test_registry_factories_build_the_right_adapters():
     settings = Settings(github_token=SecretStr("t"))
     classes = {
         "leetcode": LeetCodeScraper, "codechef": CodeChefScraper, "codeforces": CodeforcesScraper,
-        "cses": CSESScraper, "gfg": GFGScraper,
+        "cses": CSESScraper, "gfg": GFGScraper, "neetcode": NeetCodeScraper,
     }
     for key, spec in build_registry().items():
         async with spec.factory(settings) as scraper:
