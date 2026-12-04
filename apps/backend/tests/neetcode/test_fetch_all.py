@@ -389,7 +389,9 @@ async def test_incremental_error_leaves_neetcode_json_untouched_and_sends_error_
     registry = {
         "neetcode": AdapterSpec(
             "neetcode",
-            lambda s: NeetCodeScraper(client=active_client[0], settings=s, store=make_store()),
+            lambda s: NeetCodeScraper(
+                client=active_client[0], settings=s, store=make_store(), clock=lambda: now[0]
+            ),
             (type(RequestError("x")).__base__,),
         )
     }

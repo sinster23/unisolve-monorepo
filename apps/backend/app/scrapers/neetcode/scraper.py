@@ -21,6 +21,7 @@ so the next run sees the same last-update date and can retry the same window.
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, NoReturn
@@ -49,6 +50,10 @@ from app.storage.exceptions import SnapshotCorruptedError
 _UNSET: Any = object()  # sentinel: load the previous snapshot from storage
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 @dataclass
 class CrawlPlan:
     """Which days to crawl, and how the result relates to the stored snapshot."""
@@ -69,12 +74,14 @@ class NeetCodeScraper:
         settings: Settings | None = None,
         *,
         store: Any | None = None,
+        clock: Callable[[], datetime] = _utcnow,
     ) -> None:
         self._settings = settings or (client.settings if client else None) or get_settings()
         self._owns_client = client is None
         self._client = client or NeetCodeClient(self._settings)
         self._store = store
         self._owns_store = store is None
+        self._clock = clock
         self._last_daily_errors: dict[str, NeetCodeError] = {}
 
     async def __aenter__(self) -> "NeetCodeScraper":
@@ -224,7 +231,7 @@ class NeetCodeScraper:
             return PlatformData(
                 platform=self.platform,
                 username=username or self._settings.neetcode_username or "unknown",
-                fetched_at=datetime.now(timezone.utc),
+                fetched_at=self._clock(),
                 statistics=PlatformStatistics(),
                 metadata=meta,
             )
@@ -243,7 +250,7 @@ class NeetCodeScraper:
             return PlatformData(
                 platform=self.platform,
                 username=username or self._settings.neetcode_username or "unknown",
-                fetched_at=datetime.now(timezone.utc),
+                fetched_at=self._clock(),
                 statistics=PlatformStatistics(),
                 metadata=meta,
             )
@@ -325,7 +332,7 @@ class NeetCodeScraper:
                 )
 
         meta.warnings.extend(warnings)
-        activity = normalizer.normalize_activity(streak, meta.warnings)
+        activity = normalizer.normalize_activity(streak, meta.warnings, now=self._clock())
         statistics = normalizer.normalize_statistics(solved, submissions, profile=profile)
         expected = normalizer.expected_from_profile(profile) if profile else None
         if expected is None:
@@ -341,7 +348,7 @@ class NeetCodeScraper:
             platform=self.platform,
             username=handle,
             profile_url=normalizer.build_profile_url(handle),
-            fetched_at=datetime.now(timezone.utc),
+            fetched_at=self._clock(),
             statistics=statistics,
             solved_problems=solved,
             recent_submissions=submissions,
