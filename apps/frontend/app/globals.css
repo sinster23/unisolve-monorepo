@@ -1,58 +1,798 @@
+/* Design tokens: white paper, ink text, lavender lines, pink accent (matches Sakuga VFX).
+   The --sk-* variables are read by the Sakuga components; override them here, not in the files.
+
+   Every surface in the app (cards, panels, buttons, links, states) is built from the same
+   Sakuga recipe the components use: a thick ink border, a 15px radius and a hard offset
+   lavender shadow. Use the --sk-* tokens below instead of inventing new borders or shadows. */
+:root {
+  --page: #ffffff;
+  --text: #1d1a4a;
+  --mute: #8580b0;
+  --line: #dcdaf0;
+  --chip: #f4f3fc;
+
+  --sk-ink: #1d1a4a;
+  --sk-card: #ffffff;
+  --sk-pri: #8f8df7;
+  --sk-acc: #ff5fa8;
+  --sk-dim: #8580b0;
+
+  /* Sakuga surface recipe (same values the components define; set here so the first
+     paint matches before the component scripts have loaded). */
+  --sk-bw: 3.2px;
+  --sk-r: 15px;
+  --sk-soft: #b8b3ff;
+  --sk-track: #c9cbe0;
+  --sk-sh: 6px 7px 0 var(--sk-soft);
+  --sk-sh-sm: 4px 5px 0 var(--sk-soft);
+  --sk-heading: "Avenir Next", "Nunito", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --sk-pop: cubic-bezier(0.3, 1.6, 0.5, 1);
+}
+
 * {
   box-sizing: border-box;
 }
 
-html,
+html {
+  -webkit-text-size-adjust: 100%;
+  overflow-x: clip;
+  background: var(--page);
+}
+
 body {
   margin: 0;
-  min-height: 100%;
+  color: var(--text);
+  background: var(--page);
+  font: 500 15px/1.45 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
 }
 
-body {
-  background: #0b1020;
-  color: #f5f7fb;
-  font-family: Arial, Helvetica, sans-serif;
+a {
+  color: inherit;
 }
 
-.page {
-  display: grid;
-  min-height: 100vh;
-  place-items: center;
-  padding: 32px;
+:focus-visible {
+  outline: 2.5px solid #ff5fa8;
+  outline-offset: 3px;
 }
 
-.hero {
-  width: min(760px, 100%);
+h1,
+h2 {
+  font-family: var(--sk-heading);
+  font-style: italic;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.wrap {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 32px 16px 80px;
 }
 
 .eyebrow {
-  color: #93a7ff;
+  margin: 0 0 8px;
+  color: var(--mute);
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.14em;
 }
 
-h1 {
-  max-width: 720px;
-  margin: 14px 0;
-  font-size: clamp(42px, 8vw, 76px);
-  letter-spacing: -0.06em;
-  line-height: 1.02;
+.hero h1 {
+  margin: 0;
+  font-size: clamp(30px, 6vw, 52px);
+  line-height: 1.05;
 }
 
-.description {
-  max-width: 620px;
-  color: #bac4d9;
+.lede {
+  max-width: 640px;
+  margin: 10px 0 0;
+  color: var(--mute);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 28px;
+  padding: 20px 18px;
+  border: var(--sk-bw) solid var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--sk-card);
+  box-shadow: var(--sk-sh-sm);
+}
+
+.card h2 {
+  margin: 0;
   font-size: 18px;
-  line-height: 1.7;
 }
 
-.status {
-  display: inline-block;
-  margin-top: 24px;
-  border: 1px solid #34405d;
-  border-radius: 999px;
-  padding: 9px 14px;
-  color: #b9c8ff;
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+}
+
+.mute {
+  margin: 0;
+  color: var(--mute);
   font-size: 13px;
+}
+
+/* Sakuga link button: the same look as <sakuga-button variant="secondary">, for real links. */
+.sk-link,
+.pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 16px;
+  border: var(--sk-bw) solid var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  box-shadow: var(--sk-sh-sm);
+  font: italic 800 14px/1.1 var(--sk-heading);
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: transform 0.18s var(--sk-pop), box-shadow 0.18s var(--sk-pop);
+}
+
+.sk-link:hover,
+.pill:hover {
+  transform: translate(-1px, -2px);
+  box-shadow: 5px 7px 0 var(--sk-soft);
+}
+
+.sk-link:active,
+.pill:active {
+  transform: translate(2px, 3px);
+  box-shadow: 1px 1px 0 var(--sk-soft);
+}
+
+.toast-slot {
+  position: fixed;
+  left: 24px;
+  bottom: 24px;
+  z-index: 50;
+}
+
+/* =========================================================================
+   Dashboard
+   Everything below styles the dashboard. It is built from the Sakuga tokens
+   above, so panels, cards, links and the Sakuga components all share one look.
+   The three difficulty colours are the only extra hues, because they need to
+   be distinct.
+   ========================================================================= */
+
+:root {
+  --easy: #2bb8a3;
+  --medium: #f2a93b;
+  --hard: var(--sk-acc);
+  --unknown: var(--sk-track);
+  --ok: #2b9a6f;
+  --warn-bg: #fff7e8;
+  --err-bg: #fff1f6;
+  --radius: var(--sk-r);
+  --radius-sm: var(--sk-r);
+}
+
+/* --- Buttons --------------------------------------------------------------
+   All buttons are <sakuga-button>. These rules only place them. */
+
+.platform-empty__button,
+.error-state__retry,
+.profile-error sakuga-button {
+  margin-top: 6px;
+}
+
+/* A compact size for the button inside the refresh bar. */
+.refresh-bar__button::part(button) {
+  padding: 9px 20px;
+  font-size: 15px;
+}
+
+/* --- Page-level profile states ------------------------------------------- */
+
+.dashboard-page {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+/* --- Loading screen ------------------------------------------------------ */
+
+.loading-screen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: calc(100vh - 200px);
+  padding: 24px 0;
+  text-align: center;
+  --sk-progress-width: min(460px, 100%);
+}
+
+.loading-screen .eyebrow {
+  margin: 0;
+}
+
+.loading-screen__title {
+  margin: 0;
+  font-size: clamp(26px, 5vw, 40px);
+  line-height: 1.1;
+}
+
+.loading-screen__detail {
+  margin: 0;
+  color: var(--mute);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.profile-error,
+.profile-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 8px;
+  padding: 28px 20px;
+  border: var(--sk-bw) dashed var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--sk-card);
+  color: var(--mute);
+  text-align: center;
+}
+
+.profile-error {
+  border-style: solid;
+  background: var(--err-bg);
+  box-shadow: 4px 5px 0 var(--sk-acc);
+}
+
+.profile-error h2,
+.profile-empty h2 {
+  margin: 0 0 6px;
+  color: var(--text);
+  font-size: 18px;
+}
+
+.profile-error p,
+.profile-empty p {
+  margin: 0 0 14px;
+}
+
+.profile-empty p {
+  margin-bottom: 0;
+}
+
+/* --- Platform tabs ------------------------------------------------------- */
+
+.platform-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* Tabs scroll sideways on narrow screens instead of wrapping or overflowing.
+   The padding gives the raised tab, its top edge and the offset shadow room, so the
+   scroll container does not clip them (the component's own margin sits outside it). */
+.platform-tabs sakuga-tabs {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 0;
+  padding: 14px 10px 10px 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  text-transform: capitalize;
+}
+
+.platform-tabs sakuga-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.platform-tabs__gist {
+  flex-shrink: 0;
+}
+
+/* --- Platform panel ------------------------------------------------------ */
+
+.platform-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  transition: opacity 0.2s ease;
+}
+
+/* Old numbers stay visible during a refresh but are visibly "in progress". */
+.platform-panel[aria-busy="true"] .stats-grid,
+.platform-panel[aria-busy="true"] .difficulty {
+  opacity: 0.6;
+}
+
+.platform-panel__inline-error {
+  padding: 10px 14px;
+  border: var(--sk-bw) solid var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--err-bg);
+  box-shadow: 4px 5px 0 var(--sk-acc);
+  font-size: 13px;
+}
+
+.platform-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+/* --- Dashboard header ---------------------------------------------------- */
+
+.dashboard-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dashboard-header__identity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dashboard-header__platform {
+  color: var(--mute);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.dashboard-header__username {
+  overflow: hidden;
+  font-family: var(--sk-heading);
+  font-size: clamp(22px, 4vw, 30px);
+  font-style: italic;
+  font-weight: 800;
+  line-height: 1.15;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+a.dashboard-header__username:hover {
+  color: var(--sk-pri);
+}
+
+.dashboard-header__external-icon {
+  margin-left: 6px;
+  color: var(--mute);
+  font-size: 0.6em;
+  font-style: normal;
+  vertical-align: super;
+}
+
+/* --- Refresh bar --------------------------------------------------------- */
+
+/* No overflow:hidden here: the button's impact burst and the tooltip bubble draw outside
+   the bar. The progress line clips itself instead (see below). */
+.refresh-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 18px;
+  border: var(--sk-bw) solid var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--chip);
+  box-shadow: var(--sk-sh-sm);
+}
+
+.refresh-bar__copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  min-width: 0;
+}
+
+.refresh-bar__updated,
+.refresh-bar__status {
+  margin: 0;
+  font-size: 13px;
+}
+
+.refresh-bar__updated {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+}
+
+/* <sakuga-tooltip> ships with a 60px top margin and a 42px button; shrink it to sit
+   inline next to the "Updated …" text. */
+.refresh-bar__tip {
+  margin-top: 0;
+}
+
+.refresh-bar__tip::part(button) {
+  width: 24px;
+  height: 24px;
+  border-width: 2.4px;
+  box-shadow: 2px 3px 0 var(--sk-soft);
+  font-size: 12px;
+}
+
+.refresh-bar__status {
+  color: var(--mute);
+}
+
+.refresh-bar__status--fresh {
+  color: var(--mute);
+}
+
+.refresh-bar__status--refreshed {
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.refresh-bar__status--rejected {
+  color: #c2386f;
+  font-weight: 700;
+}
+
+/* Indeterminate progress line along the bottom edge, in the same ink and pink as
+   <sakuga-progress>. It clips itself to the bar's rounded corners. */
+.refresh-bar__progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 9px;
+  overflow: hidden;
+  border-top: 2.4px solid var(--sk-ink);
+  border-radius: 0 0 calc(var(--sk-r) - var(--sk-bw)) calc(var(--sk-r) - var(--sk-bw));
+  background: var(--sk-card);
+}
+
+.refresh-bar__progress::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -40%;
+  width: 40%;
+  border-right: 2.4px solid var(--sk-ink);
+  background: var(--sk-acc);
+  animation: refresh-slide 1.1s ease-in-out infinite;
+}
+
+@keyframes refresh-slide {
+  to {
+    left: 100%;
+  }
+}
+
+/* --- Data notice (partial data / warnings) ------------------------------- */
+
+.data-notice {
+  padding: 14px 18px;
+  border: var(--sk-bw) solid var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--warn-bg);
+  box-shadow: 4px 5px 0 var(--medium);
+  font-size: 13px;
+}
+
+.data-notice h2 {
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+
+.data-notice p {
+  margin: 0;
+  color: var(--mute);
+}
+
+.data-notice ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
+.data-notice li + li {
+  margin-top: 2px;
+}
+
+/* --- Stats grid & cards -------------------------------------------------- */
+
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 18px 16px;
+}
+
+.stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 16px;
+  border: var(--sk-bw) solid var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--sk-card);
+  box-shadow: var(--sk-sh-sm);
+  transition: transform 0.18s var(--sk-pop), box-shadow 0.18s var(--sk-pop);
+}
+
+.stat-card:hover {
+  transform: translate(-1px, -2px);
+  box-shadow: 5px 7px 0 var(--sk-soft);
+}
+
+.stat-card p {
+  margin: 0;
+}
+
+.stat-card__label {
+  color: var(--mute);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.stat-card__value {
+  overflow: hidden;
+  font-family: var(--sk-heading);
+  font-size: clamp(24px, 3.4vw, 32px);
+  font-style: italic;
+  font-weight: 800;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stat-card__sublabel {
+  color: var(--mute);
+  font-size: 12px;
+}
+
+.stat-card--positive {
+  background: linear-gradient(180deg, var(--chip), var(--sk-card));
+}
+
+.stat-card--positive .stat-card__value {
+  color: var(--sk-pri);
+}
+
+.stat-card--muted .stat-card__value {
+  color: var(--mute);
+}
+
+/* --- Difficulty breakdown ------------------------------------------------ */
+
+.difficulty {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 18px 20px;
+  border: var(--sk-bw) solid var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--sk-card);
+  box-shadow: var(--sk-sh-sm);
+}
+
+.difficulty__header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.difficulty__header h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.difficulty__header span {
+  color: var(--mute);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Same bar as <sakuga-progress>: ink outline, pill shape, flat fills with ink dividers. */
+.difficulty__bar {
+  display: flex;
+  height: 22px;
+  overflow: hidden;
+  border: 3px solid var(--sk-ink);
+  border-radius: 999px;
+  background: var(--sk-card);
+}
+
+.difficulty__segment {
+  display: block;
+  height: 100%;
+  transition: width 0.4s ease;
+}
+
+.difficulty__segment + .difficulty__segment {
+  border-left: 2.4px solid var(--sk-ink);
+}
+
+.difficulty__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+
+.difficulty__legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+
+.difficulty__legend-item span:not(.difficulty__dot) {
+  color: var(--mute);
+}
+
+.difficulty__legend-item strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.difficulty__dot {
+  width: 13px;
+  height: 13px;
+  border: 2.4px solid var(--sk-ink);
+  border-radius: 50%;
+}
+
+.difficulty__segment--easy,
+.difficulty__dot--easy {
+  background: var(--easy);
+}
+
+.difficulty__segment--medium,
+.difficulty__dot--medium {
+  background: var(--medium);
+}
+
+.difficulty__segment--hard,
+.difficulty__dot--hard {
+  background: var(--hard);
+}
+
+.difficulty__segment--unknown,
+.difficulty__dot--unknown {
+  background: var(--unknown);
+}
+
+/* --- Empty & error states ------------------------------------------------ */
+
+.empty-state,
+.error-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 36px 20px;
+  border: var(--sk-bw) dashed var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--sk-card);
+  text-align: center;
+}
+
+.error-state {
+  border-style: solid;
+  background: var(--err-bg);
+  box-shadow: 4px 5px 0 var(--sk-acc);
+}
+
+.empty-state__icon,
+.error-state__icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 4px;
+  border: 2.4px solid var(--sk-ink);
+  border-radius: 50%;
+  background: var(--chip);
+  color: var(--sk-ink);
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.error-state__icon {
+  background: var(--sk-acc);
+  color: var(--page);
+}
+
+.empty-state__title,
+.error-state__title {
+  margin: 0;
+  font-size: 18px;
+}
+
+.empty-state__message,
+.error-state__message {
+  max-width: 440px;
+  margin: 0 0 8px;
+  color: var(--mute);
+  font-size: 14px;
+}
+
+/* --- Responsive ---------------------------------------------------------- */
+
+@media (max-width: 860px) {
+  .stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .wrap {
+    padding-top: 24px;
+  }
+
+  .platform-tabs {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .platform-tabs__gist {
+    align-self: flex-end;
+  }
+
+  .refresh-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .refresh-bar__button {
+    align-self: flex-start;
+  }
+
+  .stat-card {
+    padding: 14px;
+  }
+}
+
+@media (max-width: 380px) {
+  .stats-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* --- Motion -------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .refresh-bar__progress::after {
+    animation: none;
+  }
+
+  .stat-card,
+  .sk-link,
+  .pill,
+  .difficulty__segment,
+  .platform-panel {
+    transition: none;
+  }
+
+  .stat-card:hover,
+  .sk-link:hover,
+  .pill:hover {
+    transform: none;
+  }
 }

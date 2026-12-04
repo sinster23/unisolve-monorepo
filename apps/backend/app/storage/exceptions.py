@@ -22,4 +22,4 @@ class GistDiscoveryError(StorageError):
 
 
 class GistCreationError(StorageError):
-    """Creating the snapshot Gist failed; no fallback storage is used."""
+    """Creating the snapshot Gist failed; no fallback storage is used.""",

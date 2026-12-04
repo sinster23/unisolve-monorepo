@@ -1,6 +1,7 @@
+import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 
 from app.api.deps import get_refresh_service, get_store
 from app.api.schemas import ProfileResponse
@@ -9,6 +10,7 @@ from app.services import RefreshService
 from app.storage import GistStore, StorageError
 from app.tools.github_gist import GitHubGistError
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["profile"])
 
 
@@ -18,15 +20,23 @@ async def get_profile(
     service: Annotated[RefreshService, Depends(get_refresh_service)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> ProfileResponse:
-    """Public Gist that holds the platform snapshots, plus the platforms set up in env."""
+    """Platforms set up in env, plus the public snapshot Gist.
+
+    If no Gist exists yet it is created here (manifest.json only; platform files appear when
+    each platform's first snapshot is stored). A storage failure never hides the platform list:
+    the Gist fields are null and the error is logged.
+    """
+    gist_url: str | None = None
     try:
         gist_url = await store.gist_url()
-    except (StorageError, GitHubGistError) as exc:
-        raise HTTPException(status_code=502, detail="Could not locate the snapshot Gist.") from exc
-    if gist_url is None or store.gist_id is None:
-        raise HTTPException(status_code=404, detail="No public snapshot Gist exists yet.")
+        if gist_url is None:
+            await store.initialize()
+            gist_url = await store.gist_url()
+    except (StorageError, GitHubGistError):
+        logger.warning("Could not locate or create the snapshot Gist.", exc_info=True)
+        gist_url = None
     return ProfileResponse(
-        gist_id=store.gist_id,
+        gist_id=store.gist_id if gist_url else None,
         gist_url=gist_url,
         configured_platforms=[
             platform

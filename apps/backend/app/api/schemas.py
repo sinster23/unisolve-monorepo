@@ -7,8 +7,8 @@ from app.storage import StoredSnapshot
 
 
 class ProfileResponse(BaseModel):
-    gist_id: str
-    gist_url: str
+    gist_id: str | None = None  # None until the first refresh creates the Gist
+    gist_url: str | None = None
     configured_platforms: list[str]
 
 
