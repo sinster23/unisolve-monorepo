@@ -4,10 +4,12 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from urllib.parse import quote, urljoin
 
-from app.models.common import Difficulty, PlatformStatistics, SolvedProblem, Submission
+from app.models.common import Difficulty, PlatformData, PlatformStatistics, SolvedProblem, Submission
 from app.scrapers.cses.models import ProblemsetResponse, Task
 
 CSES_BASE_URL = "https://cses.fi"
+
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 
 
 def build_profile_url(href: str | None) -> str | None:
@@ -69,39 +71,123 @@ def normalize_solved_problems(tasks: Iterable[Task]) -> list[SolvedProblem]:
 
 
 # ---- submissions ---------------------------------------------------------------
-def normalize_oldest_solves(tasks: Iterable[Task]) -> list[Submission]:
-    """One Accepted submission per solved task (its oldest), newest first."""
-    with_solve = [t for t in tasks if t.oldest_solve is not None]
-    with_solve.sort(key=lambda t: t.oldest_solve.unix_time, reverse=True)  # type: ignore[union-attr]
-    return [
+def normalize_submissions(tasks: Iterable[Task]) -> list[Submission]:
+    """Every submission row walked for the solved tasks, newest first.
+
+    Each row already carries a stable synthetic id (`cses-<task>-<unix>[-N]`), so
+    incremental merges can deduplicate by id. Failed attempts are kept: the status
+    records what the row's result icon was.
+    """
+    submissions = [
         Submission(
-            # The view page exposes no submission id, so build a stable synthetic one.
-            submission_id=f"cses-{t.id}-{t.oldest_solve.unix_time}",  # type: ignore[union-attr]
+            submission_id=row.submission_id,
             problem_id=t.id,
             problem_title=t.name,
             problem_url=build_problem_url(t.id),
-            submitted_at=unix_to_datetime(t.oldest_solve.unix_time),  # type: ignore[union-attr]
-            status="Accepted",
-            language=t.oldest_solve.language or None,  # type: ignore[union-attr]
+            submitted_at=unix_to_datetime(row.unix_time),
+            status=row.status,
+            language=row.language or None,
         )
-        for t in with_solve
+        for t in tasks
+        for row in t.submissions
     ]
+    submissions.sort(key=lambda s: s.submitted_at or _EPOCH, reverse=True)
+    return submissions
 
 
-def normalize_latest_submissions(tasks: Iterable[Task]) -> list[Submission]:
-    """One submission per task (its latest, Accepted or not), newest first."""
-    with_latest = [t for t in tasks if t.latest_submission is not None]
-    with_latest.sort(key=lambda t: t.latest_submission.unix_time, reverse=True)  # type: ignore[union-attr]
-    return [
-        Submission(
-            # The view page exposes no submission id, so build a stable synthetic one.
-            submission_id=f"cses-{t.id}-{t.latest_submission.unix_time}",  # type: ignore[union-attr]
-            problem_id=t.id,
-            problem_title=t.name,
-            problem_url=build_problem_url(t.id),
-            submitted_at=unix_to_datetime(t.latest_submission.unix_time),  # type: ignore[union-attr]
-            status=t.latest_submission.status,  # type: ignore[union-attr]
-            language=t.latest_submission.language or None,  # type: ignore[union-attr]
+# ---- merge (incremental crawls) ------------------------------------------------
+def merge_submissions(
+    previous: list[Submission], fresh: list[Submission]
+) -> tuple[list[Submission], int]:
+    """Union by stable submission_id, newest first. Returns (merged, added count)."""
+    merged = {s.submission_id: s for s in previous}
+    added = len({s.submission_id for s in fresh} - set(merged))
+    for s in fresh:
+        merged[s.submission_id] = s
+    out = sorted(merged.values(), key=lambda s: s.submitted_at or _EPOCH, reverse=True)
+    return out, added
+
+
+def merge_solved_problems(
+    previous: list[SolvedProblem], fresh: list[SolvedProblem]
+) -> tuple[list[SolvedProblem], list[str]]:
+    """Merge the walk into the previous solved list.
+
+    first_submitted_at is fixed forever: the previous value wins, but if the fresh
+    crawl proves an earlier accept, min() heals a previously wrong value.
+    last_submitted_at can only move forward: max(prev, fresh).
+    """
+    warnings: list[str] = []
+    by_pid = {p.problem_id: p for p in previous if p.problem_id}
+    merged = {p.problem_id: p for p in previous if p.problem_id}
+
+    for problem in fresh:
+        pid = problem.problem_id or ""
+        if not pid:
+            continue
+        old = by_pid.get(pid)
+        if old is None:
+            merged[pid] = problem
+            continue
+        first = old.first_submitted_at
+        if problem.first_submitted_at is not None:
+            first = (
+                min(first, problem.first_submitted_at)
+                if first is not None
+                else problem.first_submitted_at
+            )
+            if old.first_submitted_at is not None and first < old.first_submitted_at:
+                warnings.append(
+                    f"{pid}: first_submitted_at healed to the earlier accepted time {first.isoformat()}"
+                )
+        merged[pid] = problem.model_copy(
+            update={
+                "first_submitted_at": first,
+                "last_submitted_at": max(
+                    (t for t in (old.last_submitted_at, problem.last_submitted_at) if t),
+                    default=None,
+                ),
+                "title": problem.title or old.title,
+                "problem_url": problem.problem_url or old.problem_url,
+                "topics": problem.topics or old.topics,
+            }
         )
-        for t in with_latest
+    out = sorted(
+        merged.values(),
+        key=lambda p: p.last_submitted_at or p.first_submitted_at or _EPOCH,
+        reverse=True,
+    )
+    return out, warnings
+
+
+def merge_platform_data(
+    previous: PlatformData, fresh: PlatformData, *, since: str
+) -> PlatformData:
+    """Merge an incremental walk into the stored snapshot.
+
+    `fresh` holds only the submissions newer than the snapshot, so lists are merged
+    and the solved count is recomputed; statistics stay what CSES shows.
+    """
+    merged_submissions, added = merge_submissions(
+        previous.recent_submissions, fresh.recent_submissions
+    )
+    merged_solved, merge_warnings = merge_solved_problems(
+        previous.solved_problems, fresh.solved_problems
+    )
+    statistics = PlatformStatistics(total_solved=len(merged_solved))
+
+    meta = fresh.metadata.model_copy(deep=True)
+    meta.warnings = [
+        *(w for w in meta.warnings if not w.startswith("incremental fetch:")),
+        f"incremental fetch: {added} new submissions since {since}",
+        *merge_warnings,
     ]
+
+    return fresh.model_copy(
+        update={
+            "statistics": statistics,
+            "solved_problems": merged_solved,
+            "recent_submissions": merged_submissions,
+            "metadata": meta,
+        }
+    )

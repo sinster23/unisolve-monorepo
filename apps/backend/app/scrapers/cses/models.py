@@ -31,6 +31,16 @@ class LatestSubmission(_CSES):
 OldestSolve = AcceptedSolve
 
 
+class SubmissionRow(_CSES):
+    """A single submission row from the task's paginated view page."""
+
+    submission_id: str  # stable synthetic id: cses-<task>-<unix>[-N]
+    time_str: str  # "%Y-%m-%d %H:%M:%S"
+    language: str
+    unix_time: int
+    status: str  # "Accepted", "Not Accepted", "Partial", "Pending", ...
+
+
 class Task(_CSES):
     id: str  # "?" if it could not be parsed
     name: str
@@ -39,6 +49,7 @@ class Task(_CSES):
     oldest_solve: AcceptedSolve | None = None  # only set for solved tasks
     newest_solve: AcceptedSolve | None = None  # only set for solved tasks
     latest_submission: LatestSubmission | None = None  # newest row, any status
+    submissions: list[SubmissionRow] = []  # full history (newest first) for incremental merge
 
 
 class ProblemsetResponse(_CSES):

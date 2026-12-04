@@ -7,16 +7,19 @@ changes its markup, this is the only file that should need updating.
   * fetch_problemset      - problem set page, fetched once (needs a session);
                             also extracts the profile href (class "account")
   * parse_task_list       - HTML -> list of task dicts
-  * fetch_solved_details  - runs get_oldest_solve for every solved task in parallel
+  * fetch_solved_details  - runs get_solve_range for every solved task in parallel
   * get_solve_range       - walks a task's paginated submission list, returns the
                             oldest and newest Accepted solve, plus the latest
-                            submission of any status
+                            submission of any status, AND the full history
+                            (newest first) for incremental merge.
   * get_oldest_solve      - oldest Accepted solve only (wrapper)
 """
 
 import asyncio
 import re
 from datetime import datetime
+
+import httpx
 
 from app.scrapers.cses.client import fetch_url
 
@@ -40,24 +43,43 @@ def score_to_status(score_class):
     return score_class.replace('icon', '').strip() or 'Unknown'
 
 
-async def get_solve_range(client, task_id):
+def _make_submission_id(task_id: str, unix_time: int, occurrence: int) -> str:
+    """Stable synthetic submission ID for CSES (no server-side IDs available)."""
+    return f"cses-{task_id}-{unix_time}" + (f"-{occurrence}" if occurrence > 0 else "")
+
+
+async def get_solve_range(
+    client,
+    task_id: str,
+    *,
+    stop_at: set[str] | None = None,
+) -> tuple[
+    dict | None,       # oldest accepted
+    dict | None,       # newest accepted
+    dict | None,       # latest (any status)
+    list[dict],        # full history: all rows newest first, each with submission_id
+]:
     """
-    Fetch the view page for a solved task and find the oldest and newest
-    successful solves.
+    Fetch the view page for a solved task and collect all submissions.
 
     The view page lists all submissions (newest first), paginated. We walk
-    through every page and keep the rows with the smallest and largest
-    timestamp where the result is "full" (Accepted).
+    through every page and collect:
+      - oldest/newest Accepted ("full") submissions
+      - latest submission of ANY status
+      - full history of all rows (newest first), with stable synthetic IDs
 
-    While walking the same pages it also records the latest submission of ANY
-    status (accepted or not), so no extra requests are needed.
+    For incremental crawls, `stop_at` is a set of submission IDs already stored.
+    As soon as a row's generated ID is in `stop_at`, we stop: everything older
+    is already in the snapshot. Returns the rows *before* the overlap (newer).
 
     Returns:
-        (oldest, newest, latest):
+        (oldest, newest, latest, history):
           oldest/newest: dict with 'time_str', 'language', 'unix_time', or None
                          if no Accepted submission was found.
           latest:        dict with 'time_str', 'language', 'unix_time', 'status',
                          or None if no submission row could be parsed.
+          history:       list of dicts with 'time_str', 'language', 'unix_time',
+                         'status', 'submission_id' (newest first, up to overlap).
     """
     page = 1
     oldest = None
@@ -66,6 +88,10 @@ async def get_solve_range(client, task_id):
     newest_time = None
     latest = None
     latest_time = None
+    history: list[dict] = []
+
+    # Track occurrence index per unix_time for stable IDs across paginated same-second rows.
+    time_occurrence: dict[int, int] = {}
 
     while True:
         if page == 1:
@@ -78,6 +104,7 @@ async def get_solve_range(client, task_id):
         # Each submission row: <tr><td >TIME</td><td >LANG</td>...<td class="task-score icon STATUS"></td>
         rows = re.findall(r'<tr>(.*?)</tr>', html, re.DOTALL)
 
+        found_overlap = False
         for row in rows:
             if '<th' in row:  # skip header row
                 continue
@@ -101,6 +128,25 @@ async def get_solve_range(client, task_id):
             except ValueError:
                 continue
 
+            occ = time_occurrence.get(ts, 0)
+            time_occurrence[ts] = occ + 1
+            sid = _make_submission_id(task_id, ts, occ)
+
+            status = score_to_status(score_class)
+
+            # Full history row (newest first, up to overlap)
+            if stop_at is None or sid not in stop_at:
+                history.append({
+                    'time_str': time_str,
+                    'language': lang,
+                    'unix_time': ts,
+                    'status': status,
+                    'submission_id': sid,
+                })
+            else:
+                found_overlap = True
+                break  # stop processing this page; older rows are already stored
+
             # Latest submission of any status. Strict ">" keeps the first row seen
             # on ties (the list is newest first).
             if latest_time is None or ts > latest_time:
@@ -109,7 +155,7 @@ async def get_solve_range(client, task_id):
                     'time_str': time_str,
                     'language': lang,
                     'unix_time': ts,
-                    'status': score_to_status(score_class),
+                    'status': status,
                 }
 
             # Oldest/newest only count Accepted ("full") submissions
@@ -128,17 +174,16 @@ async def get_solve_range(client, task_id):
                 newest_time = ts
                 newest = solve
 
-        # Follow to next page if it exists
-        if f'href="/problemset/view/{task_id}/{page + 1}/"' not in html:
+        if found_overlap or f'href="/problemset/view/{task_id}/{page + 1}/"' not in html:
             break
         page += 1
 
-    return oldest, newest, latest
+    return oldest, newest, latest, history
 
 
 async def get_oldest_solve(client, task_id):
     """Oldest successful solve of a task (see get_solve_range), or None."""
-    oldest, _, _ = await get_solve_range(client, task_id)
+    oldest, _, _, _ = await get_solve_range(client, task_id)
     return oldest
 
 
@@ -211,18 +256,40 @@ async def fetch_problemset(client):
     }
 
 
-async def fetch_solved_details(client, solved_tasks):
+async def fetch_solved_details(client, solved_tasks, *, stop_at_by_task=None):
     """
     For the successfully solved problems only, fetch each task's view page
-    in parallel to get the oldest and newest successful solve details and the
-    latest submission (any status).
+    in parallel to get the oldest and newest successful solve details, the
+    latest submission (any status), and the task's full submission history.
+
+    `stop_at_by_task` maps a task id to the set of submission IDs already in the
+    stored snapshot. For those tasks the walk stops at the first overlap, so only
+    submissions newer than the snapshot are returned.
+
+    Returns a dict {task_id: exception} for the tasks that could not be fetched;
+    the tasks that succeeded are filled in place with 'oldest_solve',
+    'newest_solve', 'latest_submission' and 'submissions'.
     """
     if not solved_tasks:
-        return
+        return {}
 
-    tasks = [get_solve_range(client, task['id']) for task in solved_tasks]
-    solves = await asyncio.gather(*tasks)
-    for task, (oldest, newest, latest) in zip(solved_tasks, solves):
+    stop_at_by_task = stop_at_by_task or {}
+    tasks = [
+        get_solve_range(client, task['id'], stop_at=stop_at_by_task.get(task['id']))
+        for task in solved_tasks
+    ]
+    solves = await asyncio.gather(*tasks, return_exceptions=True)
+
+    failures: dict[str, BaseException] = {}
+    for task, result in zip(solved_tasks, solves):
+        if isinstance(result, BaseException):
+            if not isinstance(result, httpx.HTTPError):
+                raise result  # a parsing/programming error, not a transient fetch failure
+            failures[task['id']] = result
+            continue
+        oldest, newest, latest, submissions = result
         task['oldest_solve'] = oldest
         task['newest_solve'] = newest
         task['latest_submission'] = latest
+        task['submissions'] = submissions
+    return failures
