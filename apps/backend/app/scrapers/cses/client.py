@@ -93,6 +93,7 @@ def login_cses(username, password):
 async def fetch_url(client, url):
     # Asynchronously send the request, freeing up the loop for other requests
     response = await client.get(url)
+    response.raise_for_status()
     return response.text
 
 

@@ -1,11 +1,11 @@
 """One-shot live check for the CSES adapter.
 
-Reads CSES_USERNAME / CSES_PASSWORD from the root .env, runs fetch_all(), and
-writes everything needed for verification to tests/cses/live_output.json:
+Reads CSES_USERNAME / CSES_PASSWORD from the root .env, runs a full fetch_all(),
+and writes everything needed for verification to tests/cses/live_output.json:
 
   - the normalized PlatformData
   - the raw (pre-normalization) parsed problem set, including the oldest/newest
-    Accepted solve found for every solved task
+    Accepted solve and the full submission history found for every solved task
   - a log of every HTTP request made (URL, status, timing; no bodies)
   - automatic consistency checks
 
@@ -42,9 +42,16 @@ def run_checks(data, raw_problemset: dict | None) -> list[dict]:
         for p in solved
         if p.first_submitted_at and p.last_submitted_at and p.first_submitted_at > p.last_submitted_at
     ]
-    # Submission list is "oldest solve per task", so it must line up with first_submitted_at.
+    # Full history is stored, so each solved problem has at least one submission and
+    # its oldest/newest Accepted rows line up with first/last_submitted_at.
+    accepted_by_task: dict[str, list] = {}
+    for s in subs:
+        if s.status == "Accepted" and s.submitted_at is not None:
+            accepted_by_task.setdefault(s.problem_id, []).append(s.submitted_at)
     first_by_id = {p.problem_id: p.first_submitted_at for p in solved}
-    sub_mismatch = [s.problem_id for s in subs if first_by_id.get(s.problem_id) != s.submitted_at]
+    last_by_id = {p.problem_id: p.last_submitted_at for p in solved}
+    first_mismatch = [pid for pid, ts in accepted_by_task.items() if min(ts) != first_by_id.get(pid)]
+    last_mismatch = [pid for pid, ts in accepted_by_task.items() if max(ts) != last_by_id.get(pid)]
     expected = len(raw_problemset["solved"]) if raw_problemset else None
 
     return [
@@ -63,10 +70,13 @@ def run_checks(data, raw_problemset: dict | None) -> list[dict]:
         check("every solved problem has last_submitted_at", not any(l is None for l in lasts),
               f"missing for {missing_dates[:10]}" if missing_dates else ""),
         check("first_submitted_at <= last_submitted_at", not bad_order, f"violations: {bad_order[:10]}"),
-        check("recent submissions == one per solved problem", len(subs) == len(solved),
+        check("recent submissions >= one per solved problem", len(subs) >= len(solved),
               f"{len(subs)} vs {len(solved)}"),
-        check("submissions all Accepted", all(s.status == "Accepted" for s in subs)),
-        check("submissions match first_submitted_at", not sub_mismatch, f"mismatches: {sub_mismatch[:10]}"),
+        check("submissions all have a status", all(bool(s.status) for s in subs)),
+        check("accepted submissions match first_submitted_at", not first_mismatch,
+              f"mismatches: {first_mismatch[:10]}"),
+        check("accepted submissions match last_submitted_at", not last_mismatch,
+              f"mismatches: {last_mismatch[:10]}"),
         check("submission ids unique", len({s.submission_id for s in subs}) == len(subs)),
         check("all timestamps timezone-aware", all(t is None or t.tzinfo is not None for t in stamps)),
         check("unsupported stats left None (not 0)",
@@ -90,7 +100,7 @@ async def main() -> int:
     async def capturing_fetch_problemset(client):
         raw = await original_fetch_problemset(client)
         # Same dict object that fetch_solved_details later fills in place, so by the
-        # end of the run it also holds oldest_solve / newest_solve for every task.
+        # end of the run it also holds oldest/newest_solve and submissions per task.
         captured["problemset"] = raw
         return raw
 
@@ -116,7 +126,8 @@ async def main() -> int:
 
             http.get = recording_get
             try:
-                data = await scraper.fetch_all()
+                # Full crawl: do not load or merge the stored Gist snapshot.
+                data = await scraper.fetch_all(previous=None)
                 result["platform_data"] = json.loads(data.model_dump_json())
                 result["checks"] = run_checks(data, captured.get("problemset"))
             except Exception as exc:
