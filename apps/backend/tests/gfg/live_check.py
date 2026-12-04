@@ -1,8 +1,8 @@
 """One-shot live check for the GFG adapter.
 
 Reads GFG_COOKIE (or GFG_USERNAME / GFG_PASSWORD) from the root .env or the
-environment, runs fetch_all(), and writes everything needed for verification to
-tests/gfg/live_output.json:
+environment, runs a full fetch_all(previous=None), and writes everything needed for
+verification to tests/gfg/live_output.json:
 
   - the normalized PlatformData
   - the raw (pre-normalization) fetch: solved listing, per-problem submissions,
@@ -128,7 +128,6 @@ async def main() -> int:
     async with GFGScraper(settings=settings) as scraper:
         http = scraper._client._http
         original_request = http.request
-        original_fetch_profile = scraper.fetch_profile
 
         async def recording_request(method, url, *args, **kwargs):
             # Only method, URL and timing are logged: never headers (cookies) or bodies (password).
@@ -145,18 +144,14 @@ async def main() -> int:
             entry["status"] = resp.status_code
             return resp
 
-        async def capturing_fetch_profile(*args, **kwargs):
-            raw = await original_fetch_profile(*args, **kwargs)
-            captured["raw"] = raw
-            return raw
-
         http.request = recording_request
-        scraper.fetch_profile = capturing_fetch_profile
         try:
-            data = await scraper.fetch_all()
+            # A live check wants the full crawl, never a merge into the stored Gist.
+            data = await scraper.fetch_all(previous=None)
             result["platform_data"] = json.loads(data.model_dump_json())
         except Exception as exc:
             result["error"] = f"{type(exc).__name__}: {exc}"
+        captured["raw"] = scraper._last_fetch
         secrets = [v for v in scraper._client._cookies.values() if len(v) >= 16]
 
     raw = captured.get("raw")

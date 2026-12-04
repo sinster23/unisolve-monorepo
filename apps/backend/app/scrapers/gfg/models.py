@@ -41,3 +41,11 @@ class ListingEntry(_GFG):
 
     title: str | None = None
     bucket: str | None = None  # school / basic / easy / medium / hard
+    user_subtime: str | None = None  # "%Y-%m-%d %H:%M:%S" in GFG's timezone
+
+    @field_validator("user_subtime", mode="before")
+    @classmethod
+    def _str_or_none(cls, v):
+        # The endpoint is undocumented: a non-string here means "no usable date",
+        # not a reason to crash. Incremental planning opens such problems to be safe.
+        return v if isinstance(v, str) else None
