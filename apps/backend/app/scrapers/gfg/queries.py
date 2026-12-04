@@ -50,7 +50,11 @@ def parse_solved_listing(payload) -> dict[str, ListingEntry]:
         if isinstance(node, dict):
             if isinstance(node.get("slug"), str):
                 title = node.get("pname") or node.get("problem_name")
-                found.setdefault(node["slug"], ListingEntry(title=title, bucket=bucket))
+                subtime = node.get("user_subtime")
+                found.setdefault(
+                    node["slug"],
+                    ListingEntry(title=title, bucket=bucket, user_subtime=subtime),
+                )
                 return
             for k, v in node.items():
                 key = k.lower() if isinstance(k, str) else None

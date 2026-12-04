@@ -8,6 +8,7 @@ from urllib.parse import quote
 from app.models.common import (
     ActivityCalendar,
     Difficulty,
+    PlatformData,
     PlatformStatistics,
     SolvedProblem,
     Submission,
@@ -15,6 +16,8 @@ from app.models.common import (
 from app.scrapers.gfg.models import ListingEntry, ProblemSubmissions, RawSubmission
 
 GFG_BASE_URL = "https://www.geeksforgeeks.org"
+
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 
 
 def build_profile_url(handle: str) -> str:
@@ -127,9 +130,120 @@ def normalize_problems(
         )
 
     submissions.sort(
-        key=lambda s: s.submitted_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True
+        key=lambda s: s.submitted_at or _EPOCH, reverse=True
     )
     return solved, submissions, warnings
+
+
+# ---- merge (incremental crawls) ---------------------------------------------------
+def merge_submissions(
+    previous: list[Submission], fresh: list[Submission]
+) -> tuple[list[Submission], int]:
+    """Union by stable submission_id, newest first. Returns (merged, added count)."""
+    merged = {s.submission_id: s for s in previous}
+    added = len({s.submission_id for s in fresh} - set(merged))
+    for s in fresh:
+        merged[s.submission_id] = s
+    out = sorted(merged.values(), key=lambda s: s.submitted_at or _EPOCH, reverse=True)
+    return out, added
+
+
+def merge_solved_problems(
+    previous: list[SolvedProblem], fresh: list[SolvedProblem]
+) -> tuple[list[SolvedProblem], list[str]]:
+    """Merge the window crawl into the previous solved list.
+
+    first_submitted_at is fixed forever: the previous value wins, but if the fresh crawl
+    proves an earlier accept (a previously wrong stored value), min() heals it.
+    last_submitted_at can only move forward: max(prev, fresh).
+    """
+    warnings: list[str] = []
+    by_pid = {p.problem_id: p for p in previous if p.problem_id}
+    merged = {p.problem_id: p for p in previous if p.problem_id}
+
+    for problem in fresh:
+        pid = problem.problem_id or ""
+        if not pid:
+            continue
+        old = by_pid.get(pid)
+        if old is None:
+            merged[pid] = problem
+            continue
+        first = old.first_submitted_at
+        if problem.first_submitted_at is not None:
+            first = (
+                min(first, problem.first_submitted_at)
+                if first is not None
+                else problem.first_submitted_at
+            )
+            if old.first_submitted_at is not None and first < old.first_submitted_at:
+                warnings.append(
+                    f"{pid}: first_submitted_at healed to the earlier accepted time {first.isoformat()}"
+                )
+        merged[pid] = problem.model_copy(
+            update={
+                "first_submitted_at": first,
+                "last_submitted_at": max(
+                    (t for t in (old.last_submitted_at, problem.last_submitted_at) if t),
+                    default=None,
+                ),
+                # fresh row carries the newer title/difficulty, but never lose a known one
+                "title": problem.title or old.title,
+                "difficulty": (
+                    problem.difficulty
+                    if problem.difficulty != Difficulty.UNKNOWN
+                    else old.difficulty
+                ),
+                "problem_url": problem.problem_url or old.problem_url,
+                "topics": problem.topics or old.topics,
+            }
+        )
+    out = sorted(
+        merged.values(),
+        key=lambda p: p.last_submitted_at or p.first_submitted_at or _EPOCH,
+        reverse=True,
+    )
+    return out, warnings
+
+
+def merge_platform_data(
+    previous: PlatformData,
+    fresh: PlatformData,
+    *,
+    since: str,
+    tz: timezone,
+) -> PlatformData:
+    """Merge an incremental window crawl into the stored snapshot.
+
+    `fresh` holds only the window problems, so lists are merged and totals recomputed;
+    the activity calendar is recomputed from the merged submissions (GFG has no
+    server-side activity map).
+    """
+    merged_submissions, added = merge_submissions(
+        previous.recent_submissions, fresh.recent_submissions
+    )
+    merged_solved, merge_warnings = merge_solved_problems(
+        previous.solved_problems, fresh.solved_problems
+    )
+    statistics = normalize_statistics(merged_solved, merged_submissions)
+    activity = normalize_activity(merged_submissions, tz)
+
+    meta = fresh.metadata.model_copy(deep=True)
+    meta.warnings = [
+        *(w for w in meta.warnings if not w.startswith("incremental fetch:")),
+        f"incremental fetch: {added} new submissions since {since}",
+        *merge_warnings,
+    ]
+
+    return fresh.model_copy(
+        update={
+            "statistics": statistics,
+            "solved_problems": merged_solved,
+            "recent_submissions": merged_submissions,
+            "activity": activity,
+            "metadata": meta,
+        }
+    )
 
 
 # ---- statistics / activity -----------------------------------------------------
