@@ -39,7 +39,7 @@ from app.services.refresh_service import _secret_values
 from app.storage import GistStore, StorageError
 from app.tools.github_gist import GitHubGistClient, GitHubGistError
 
-ALL_PLATFORMS = ("leetcode", "codechef", "codeforces", "cses", "gfg", "neetcode")
+ALL_PLATFORMS = ("leetcode", "codechef", "codeforces", "cses", "gfg", "neetcode", "code360")
 PUBLIC_USER_PLATFORMS = ("codeforces", "codechef", "leetcode")  # "no such user" is a clean failure
 _FAILURES: list[str] = []
 
@@ -59,6 +59,7 @@ def configured_platforms(s: Settings) -> list[str]:
         "cses": bool(s.cses_username),
         "gfg": bool(s.gfg_username) or s.has_gfg_credentials,
         "neetcode": s.has_neetcode_credentials,
+        "code360": s.has_code360_credentials,
     }
     return [p for p in ALL_PLATFORMS if flags[p]]
 

@@ -30,7 +30,10 @@ app.add_middleware(
 
 
 @app.get("/api/health", tags=["health"])
+@app.get("/health", tags=["health"], include_in_schema=False)
 async def health_check() -> dict[str, str]:
+    # /api/health is the canonical path; /health is the common default many
+    # uptime probes and platform healthchecks hit first.
     return {"status": "ok"}
 
 
