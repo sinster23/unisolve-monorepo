@@ -4,8 +4,10 @@ Internal service interface only. It does not define any HTTP response shape.
 
 Outcomes (RefreshStatus):
   fresh      stored snapshot is younger than DATA_REFRESH_INTERVAL_HOURS; nothing scraped
-  refreshed  scraped, accepted and stored
-  rejected   scraped, but snapshot protection kept the stored snapshot
+  refreshed  scraped and stored (complete always; partial only when ALLOW_PARTIAL_SNAPSHOTS
+             is set and no complete snapshot would be regressed)
+  rejected   not stored: incomplete by default (Gist untouched), or would regress a
+             complete snapshot to partial
   failed     the adapter failed (or timed out); stored snapshot untouched, failure recorded
 Infrastructure problems (Gist/storage errors) and unexpected exceptions propagate.
 

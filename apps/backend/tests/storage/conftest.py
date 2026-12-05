@@ -24,9 +24,14 @@ def now() -> list[datetime]:
 def make_store(fake: FakeGitHub, now: list[datetime]):
     """Factory: make_store(gist_id=None, name=None, token='t', **GistStore kwargs)."""
 
-    def _make(*, gist_id: str | None = None, name: str | None = None, token: str | None = "t", **kw):
+    def _make(*, gist_id: str | None = None, name: str | None = None, token: str | None = "t", allow_partial_snapshots: bool | None = None, **kw):
+        # _env_file=None: tests must not read the developer's root .env (e.g. a local
+        # ALLOW_PARTIAL_SNAPSHOTS=true would flip the default-store policy tests).
         extra = {"github_gist_name": name} if name else {}
+        if allow_partial_snapshots is not None:
+            extra["allow_partial_snapshots"] = allow_partial_snapshots
         settings = Settings(
+            _env_file=None,
             github_token=SecretStr(token) if token else None,
             github_gist_id=gist_id,
             **extra,

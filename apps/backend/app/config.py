@@ -52,6 +52,11 @@ class Settings(BaseSettings):
     code360_concurrency: int = 8  # max in-flight requests to Code360
     request_timeout: float = 15.0
     data_refresh_interval_hours: float = Field(default=24.0, gt=0)
+    # False (default): only COMPLETE scrapes are stored in the Gist; partial scrapes are
+    # rejected and never create or replace a snapshot. True: partial scrapes may also be
+    # stored (a complete snapshot is never regressed to partial). Useful for platforms
+    # whose crawls cannot always finish (CodeChef rate limits mid-history).
+    allow_partial_snapshots: bool = False
     # Comma-separated browser origins allowed to call the API. No wildcard.
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
