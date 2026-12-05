@@ -1,10 +1,14 @@
 """HTTP transport for CodeChef. Contains no business logic.
 
 CodeChef sits behind Cloudflare, which answers bursts of requests with HTTP 429 or a
-"Just a moment..." challenge page (seen after ~10 requests about 1.4 s apart). So every
-request goes through a throttle, and rate-limited replies are retried a bounded number
-of times with backoff. Requests are therefore sequential: do not gather() calls on one
-client.
+"Just a moment..." challenge page (seen after ~10 requests about 1.4 s apart, and
+mid-crawl at 3 s spacing). So every request goes through a throttle and rate-limited
+replies are retried a bounded number of times with backoff. The defaults (3 s between
+request starts, up to 10 retries with 15 s * 2^n backoff -- 5 s to 2 h) ride out long
+Cloudflare cooldowns: a partial crawl is fatal now that the Gist only accepts complete
+snapshots. Concurrent calls on one client are fine (the scraper gathers page batches):
+request starts are serialized `min_interval` apart, and a 429 pushes every caller past
+the cooldown.
 """
 
 import asyncio
@@ -55,8 +59,8 @@ class CodeChefClient:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         min_interval: float = 3.0,
-        max_retries: int = 2,
-        retry_delay: float = 5.0,
+        max_retries: int = 10,
+        retry_delay: float = 15.0,
     ) -> None:
         self.settings = settings or get_settings()
         self._http = httpx.AsyncClient(
@@ -91,14 +95,23 @@ class CodeChefClient:
             self._next_allowed = time.monotonic() + self._min_interval
 
     async def _retrying(self, call):  # type: ignore[no-untyped-def]
-        """Retry only rate-limited replies; every other error is raised at once."""
+        """Retry only rate-limited replies; every other error is raised at once.
+
+        A 429 means the cooldown applies to the client, not just this request, so the
+        throttle's next-allowed time is pushed forward before sleeping: concurrently
+        gathered calls then wait it out in `_throttle` instead of firing during the
+        cooldown (which keeps Cloudflare rate-limitered).
+        """
         for attempt in range(self._max_retries + 1):
             try:
                 return await call()
             except RateLimitedError:
                 if attempt == self._max_retries:
                     raise
-                await asyncio.sleep(self._retry_delay * (2**attempt))
+                delay = self._retry_delay * (2**attempt)
+                async with self._lock:
+                    self._next_allowed = max(self._next_allowed, time.monotonic() + delay)
+                await asyncio.sleep(delay)
         raise AssertionError("unreachable")  # pragma: no cover
 
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> httpx.Response:

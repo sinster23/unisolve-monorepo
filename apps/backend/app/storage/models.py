@@ -11,8 +11,8 @@ SCHEMA_VERSION = 1
 
 EntryStatus = Literal[
     "success",  # accepted, complete
-    "partial",  # accepted, incomplete
-    "rejected",  # fetched, but worse than the stored snapshot -> old one kept
+    "partial",  # accepted, incomplete (only when ALLOW_PARTIAL_SNAPSHOTS=true)
+    "rejected",  # fetched, but incomplete -> not stored (previous snapshot kept)
     "failed",  # adapter raised -> old one kept
 ]
 
@@ -45,17 +45,27 @@ class Manifest(BaseModel):
 class SaveResult(BaseModel):
     accepted: bool
     reason: str
-    snapshot: StoredSnapshot  # what is stored now (the new one if accepted, else the old one)
+    snapshot: StoredSnapshot | None = None  # what is stored now (None if nothing stored)
     entry: PlatformEntry
 
 
 def entry_for(
-    snapshot: StoredSnapshot,
+    snapshot: StoredSnapshot | None,
     *,
     status: EntryStatus,
     attempted_at: datetime,
     error: str | None = None,
 ) -> PlatformEntry:
+    if snapshot is None:
+        return PlatformEntry(
+            status=status,
+            is_complete=False,
+            last_attempted_at=attempted_at,
+            last_successful_at=None,
+            failed_sections=[],
+            stored_records=0,
+            last_error=error,
+        )
     return PlatformEntry(
         status=status,
         is_complete=snapshot.metadata.is_complete,

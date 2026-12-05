@@ -175,36 +175,46 @@ async def test_record_failure_without_prior_snapshot(store):
 # ---- policy ------------------------------------------------------------------
 def test_policy_table():
     complete, partial = data(), data(complete=False)
-    assert should_replace(None, partial)[0]
+    # Default: only complete scrapes are stored.
+    assert not should_replace(None, partial)[0]
+    assert not should_replace(partial, partial)[0]
     assert should_replace(None, complete)[0]
     assert should_replace(complete, complete)[0]
     assert not should_replace(complete, partial)[0]
     assert should_replace(partial, complete)[0]
 
-
-def test_policy_partial_vs_partial():
-    low = data(n=50, complete=False, expected=100)
-    high = data(n=80, complete=False, expected=100)
-    assert should_replace(low, high)[0]  # better ratio
-    assert not should_replace(high, low)[0]  # worse ratio
-    a = data(complete=False, failed=["x", "y"])
-    b = data(complete=False, failed=["x"])
-    assert should_replace(a, b)[0] and not should_replace(b, a)[0]  # fewer failed sections
-    assert should_replace(data(n=2, complete=False), data(n=5, complete=False))[0]  # more problems
-    # fully tied -> the newer snapshot is accepted
-    assert should_replace(data(n=3, complete=False), data(n=3, complete=False))[0]
-    # expected on one side only -> ratio not compared, falls through to the tie rule
-    assert should_replace(data(n=5, complete=False, expected=100), data(n=5, complete=False))[0]
-    # ...but a strictly worse partial is still refused
-    assert not should_replace(data(n=5, complete=False), data(n=4, complete=False))[0]
-    assert not should_replace(data(n=5, complete=False), data(n=5, complete=False, failed=["x"]))[0]
+    # allow_partial=True: partials may be stored, but never over a complete one.
+    assert should_replace(None, partial, allow_partial=True)[0]
+    assert should_replace(None, complete, allow_partial=True)[0]
+    assert should_replace(complete, complete, allow_partial=True)[0]
+    assert not should_replace(complete, partial, allow_partial=True)[0]
+    assert should_replace(partial, partial, allow_partial=True)[0]
+    assert should_replace(partial, complete, allow_partial=True)[0]
 
 
-async def test_equal_quality_partial_refresh_advances_updated_at(store, now):
-    await store.save("leetcode", data(n=0, complete=False))
-    first = now[0]
-    now[0] += timedelta(hours=25)
+async def test_partial_scrape_never_updates_gist(store, now):
     result = await store.save("leetcode", data(n=0, complete=False))
-    assert result.accepted and result.entry.status == "partial"
-    assert (await store.load("leetcode")).updated_at == now[0] > first
-    assert (await store.load_manifest()).platforms["leetcode"].last_successful_at == now[0]
+    assert not result.accepted and result.entry.status == "rejected"
+    assert await store.load("leetcode") is None
+
+
+async def test_allow_partial_env_stores_partials(fake, now, make_store):
+    store = make_store(gist_id=GIST_ID, allow_partial_snapshots=True)
+    fake.add_gist(GIST_ID, files={})
+    # Partial with nothing stored: accepted, manifest says "partial".
+    first = await store.save("leetcode", data(n=2, complete=False))
+    assert first.accepted and first.entry.status == "partial"
+    loaded = await store.load("leetcode")
+    assert loaded is not None and len(loaded.solved_problems) == 2
+    # Partial after partial: still accepted (advances updated_at).
+    now[0] += timedelta(hours=1)
+    again = await store.save("leetcode", data(n=3, complete=False))
+    assert again.accepted and again.entry.status == "partial"
+    assert (await store.load("leetcode")).updated_at == now[0]
+    # A complete snapshot is never regressed to partial.
+    now[0] += timedelta(hours=1)
+    assert (await store.save("codechef", data("codechef", n=5))).accepted
+    second = await store.save("codechef", data("codechef", n=1, complete=False))
+    assert not second.accepted and second.entry.status == "rejected"
+    kept = await store.load("codechef")
+    assert kept is not None and len(kept.solved_problems) == 5 and kept.updated_at == now[0]

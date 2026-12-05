@@ -11,11 +11,11 @@ Needs the root .env: GITHUB_TOKEN (gist scope) plus the usernames/credentials of
 platforms you want to test. Platforms without configuration are skipped.
 
 Default mode (throwaway Gist, unique GITHUB_GIST_NAME, GITHUB_GIST_ID ignored) checks:
-  1. first refresh of every configured platform (parallel) stores a snapshot
+  1. first refresh of every configured platform (parallel) stores a snapshot when complete
   2. a fresh GistStore (= restarted process) reads the same snapshots + manifest back
   3. an immediate second refresh is served as FRESH without scraping
   4. concurrent forced refreshes of one platform share a single scrape
-  5. a partial result cannot replace a real complete snapshot
+  5. a partial result is never stored (a real complete snapshot, if any, is kept)
   6. a real adapter failure (non-existent user) keeps the stored snapshot, records the failure
   7. no configured secret appears anywhere in the public Gist
 --real-gist runs only 1, 2, 3 and 7 (no failure injection) against your configured Gist.
@@ -184,9 +184,11 @@ async def run(
             check("3 simultaneous requests shared one scrape",
                   scrapes[target] - scrapes_before == 1 and len({r.status for r in trio}) == 1,
                   f"scrapes={scrapes[target] - scrapes_before} statuses={[r.status.value for r in trio]}")
-            if not trio[0].snapshot.metadata.is_complete:
-                check(f"{target}: partial platform still advances updated_at on refresh",
-                      trio[0].snapshot.updated_at > updated_before,
+            if trio[0].status is RefreshStatus.REJECTED:
+                # A partial scrape must leave the stored complete snapshot untouched.
+                check(f"{target}: partial refresh kept the stored snapshot",
+                      trio[0].snapshot is not None
+                      and trio[0].snapshot.updated_at == updated_before,
                       f"statuses={[r.status.value for r in trio]}")
 
             # ---- 5. partial must not replace complete ----------------------------------------

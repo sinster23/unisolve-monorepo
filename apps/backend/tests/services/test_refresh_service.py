@@ -137,23 +137,22 @@ async def test_interval_comes_from_settings(make_service, adapters, now):
     assert adapters.calls["cses"] == 2
 
 
-async def test_incomplete_snapshot_is_still_fresh_within_interval(service, adapters, now):
+async def test_partial_scrape_is_rejected_and_not_stored(service, adapters, now):
     adapters.behaviour["leetcode"] = lambda: _async(data("leetcode", n=2, complete=False, failed=["x"]))
     first = await service.refresh("leetcode")
-    assert first.status is RefreshStatus.REFRESHED and not first.snapshot.metadata.is_complete
+    assert first.status is RefreshStatus.REJECTED and first.snapshot is None
+    # Nothing was stored, so the platform is not fresh: the next refresh scrapes again.
     again = await service.refresh("leetcode")
-    assert again.status is RefreshStatus.FRESH and adapters.calls["leetcode"] == 1
+    assert again.status is RefreshStatus.REJECTED and adapters.calls["leetcode"] == 2
 
 
-async def test_permanently_partial_platform_keeps_updating(service, adapters, now):
+async def test_permanently_partial_platform_never_updates_the_gist(service, adapters, now):
     adapters.behaviour["leetcode"] = lambda: _async(data("leetcode", n=0, complete=False))
     first = await service.refresh("leetcode")
     now[0] += timedelta(hours=25)
     second = await service.refresh("leetcode")
-    assert second.status is RefreshStatus.REFRESHED  # equal-quality partial is accepted
-    assert second.snapshot.updated_at > first.snapshot.updated_at
-    third = await service.refresh("leetcode")  # and is fresh again afterwards
-    assert third.status is RefreshStatus.FRESH and adapters.calls["leetcode"] == 2
+    assert first.status is RefreshStatus.REJECTED and second.status is RefreshStatus.REJECTED
+    assert second.snapshot is None and adapters.calls["leetcode"] == 2
 
 
 async def test_force_bypasses_freshness(service, adapters):

@@ -88,6 +88,7 @@ class GistStore:
         discovery_max_pages: int = 10,
     ) -> None:
         self._settings = settings or (client.settings if client else None) or get_settings()
+        self._allow_partial = self._settings.allow_partial_snapshots
         self._owns_client = client is None
         self._client = client or GitHubGistClient(self._settings)
         self._clock = clock
@@ -338,7 +339,7 @@ class GistStore:
                 existing = None
 
             now = self._clock()
-            replace, reason = should_replace(existing, data)
+            replace, reason = should_replace(existing, data, allow_partial=self._allow_partial)
             files: dict[str, str | None] = {}
 
             if replace:
@@ -346,7 +347,6 @@ class GistStore:
                 status = "success" if snapshot.metadata.is_complete else "partial"
                 files[name] = snapshot.model_dump_json(indent=2)
             else:
-                assert existing is not None  # should_replace only refuses when one exists
                 snapshot = existing
                 status = "rejected"
 

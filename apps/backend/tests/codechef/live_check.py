@@ -4,8 +4,9 @@ Run from apps/backend:
 
     python -m tests.codechef.live_check [handle] [--max-pages N] [--min-interval SECONDS]
 
-Handle defaults to CODECHEF_USERNAME. To test the FULL submission history of a heavy
-account (~28 pages) at a safe pace:   --max-pages 40 --min-interval 3
+Handle defaults to CODECHEF_USERNAME. By default every page of the submission history
+is fetched (--max-pages sets a cap). To test a heavy account (~28 pages) at a safe pace:
+    --min-interval 3
 Writes tests/codechef/live_output.json (nothing secret: no credentials are used).
 """
 
@@ -53,7 +54,7 @@ class RecordingClient(CodeChefClient):
         return payload
 
 
-async def run(handle: str, max_pages: int, min_interval: float) -> int:
+async def run(handle: str, max_pages: int | None, min_interval: float) -> int:
     settings = get_settings()
     client = RecordingClient(settings, min_interval=min_interval)
     started = time.perf_counter()
@@ -61,7 +62,8 @@ async def run(handle: str, max_pages: int, min_interval: float) -> int:
     data = None
     async with CodeChefScraper(client=client, settings=settings, max_pages=max_pages) as scraper:
         try:
-            data = await scraper.fetch_all(handle)
+            # Full crawl: do not load or merge the stored Gist snapshot.
+            data = await scraper.fetch_all(handle, previous=None)
         except Exception as exc:  # noqa: BLE001 - report, don't crash the check
             error = f"{type(exc).__name__}: {exc}"
     elapsed = round(time.perf_counter() - started, 2)
@@ -80,9 +82,26 @@ async def run(handle: str, max_pages: int, min_interval: float) -> int:
         stamps = [x.submitted_at for x in data.recent_submissions] + [
             t for p in data.solved_problems for t in (p.first_submitted_at, p.last_submitted_at) if t
         ]
+        accepted_by_problem: dict[str, list] = {}
+        for sub in data.recent_submissions:
+            if sub.status == "Accepted" and sub.submitted_at is not None:
+                accepted_by_problem.setdefault(sub.problem_id, []).append(sub.submitted_at)
+        first_by_id = {p.problem_id: p.first_submitted_at for p in data.solved_problems}
+        last_by_id = {p.problem_id: p.last_submitted_at for p in data.solved_problems}
+        first_mismatch = [
+            pid for pid, ts in accepted_by_problem.items() if min(ts) != first_by_id.get(pid)
+        ]
+        last_mismatch = [
+            pid for pid, ts in accepted_by_problem.items() if max(ts) != last_by_id.get(pid)
+        ]
+        missing_dates = [
+            p.problem_id
+            for p in data.solved_problems
+            if p.first_submitted_at is None or p.last_submitted_at is None
+        ]
         checks += [
             check("auth status not_required", m.auth_status.value == "not_required", m.auth_status.value),
-            check("statistics present", s.total_solved is not None, f"total_solved={s.total_solved}"),
+            check("statistics present", s.total_solved is not None and s.total_solved == len(data.solved_problems), f"total_solved={s.total_solved}, solved_list={len(data.solved_problems)}"),
             check("contest data present", s.contest is not None,
                   str(s.contest.model_dump() if s.contest else None)),
             check("contest rating <= max_rating",
@@ -96,6 +115,12 @@ async def run(handle: str, max_pages: int, min_interval: float) -> int:
                   f"streak={a.current_streak if a else None}"),
             check("no duplicate solved problems", len(solved_ids) == len(set(solved_ids))),
             check("all timestamps timezone-aware", all(t.tzinfo is not None for t in stamps)),
+            check("every solved problem has first/last submitted_at", not missing_dates,
+                  f"missing for {missing_dates[:10]}" if missing_dates else ""),
+            check("accepted submissions match first_submitted_at", not first_mismatch,
+                  f"mismatches: {first_mismatch[:10]}"),
+            check("accepted submissions match last_submitted_at", not last_mismatch,
+                  f"mismatches: {last_mismatch[:10]}"),
             check("submission history complete", m.solved_problems_status == CollectionStatus.COMPLETE,
                   f"status={m.solved_problems_status.value}, solved list={len(data.solved_problems)}, "
                   f"expected={m.solved_problems_expected}", info=True),
@@ -124,7 +149,7 @@ async def run(handle: str, max_pages: int, min_interval: float) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("handle", nargs="?", help="CodeChef handle (default: CODECHEF_USERNAME)")
-    parser.add_argument("--max-pages", type=int, default=10)
+    parser.add_argument("--max-pages", type=int, default=None)
     parser.add_argument("--min-interval", type=float, default=3.0)
     args = parser.parse_args()
     handle = args.handle or get_settings().codechef_username
