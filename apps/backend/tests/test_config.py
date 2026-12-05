@@ -40,3 +40,20 @@ def test_username_and_blank_values():
     assert s.is_platform_configured("codeforces") is True
     s = Settings(github_token=SecretStr("t"), _env_file=None)
     assert s.is_platform_configured("codeforces") is False
+
+
+def test_code360_configured_by_both_cookies():
+    s = Settings(
+        github_token=SecretStr("t"),
+        code360_studio_rt=SecretStr("rt"),
+        code360_ninja_token=SecretStr("ninja"),
+        _env_file=None,
+    )
+    assert s.is_platform_configured("code360") is True
+
+
+def test_code360_not_configured_when_either_cookie_missing():
+    s = Settings(github_token=SecretStr("t"), code360_studio_rt=SecretStr("rt"), _env_file=None)
+    assert s.is_platform_configured("code360") is False
+    s = Settings(github_token=SecretStr("t"), _env_file=None)
+    assert s.is_platform_configured("code360") is False

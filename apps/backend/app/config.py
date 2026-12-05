@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     gfg_password: SecretStr | None = None
     gfg_concurrency: int = 32  # max in-flight requests to GFG
     gfg_utc_offset_minutes: int = 330  # GFG's "subtime" strings are IST (UTC+5:30)
+    # Naukri Code360: the two cookies that are enough to scrape, copied from a
+    # logged-in browser. studio_rt (httpOnly refresh token) mints the 1-hour
+    # studio_at; ninja_auth_token is the 30-day API token.
+    code360_studio_rt: SecretStr | None = None
+    code360_ninja_token: SecretStr | None = None
+    code360_concurrency: int = 8  # max in-flight requests to Code360
     request_timeout: float = 15.0
     data_refresh_interval_hours: float = Field(default=24.0, gt=0)
     # Comma-separated browser origins allowed to call the API. No wildcard.
@@ -83,6 +89,15 @@ class Settings(BaseSettings):
             and self.gfg_password.get_secret_value().strip()
         )
         return has_cookie or has_login
+
+    @property
+    def has_code360_credentials(self) -> bool:
+        """True when both Code360 cookies are present. Says nothing about
+        validity: that is only known once the refresh exchange is made."""
+        return all(
+            secret is not None and secret.get_secret_value().strip()
+            for secret in (self.code360_studio_rt, self.code360_ninja_token)
+        )
 
     @property
     def has_neetcode_credentials(self) -> bool:

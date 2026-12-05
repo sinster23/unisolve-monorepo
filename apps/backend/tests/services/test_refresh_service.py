@@ -12,6 +12,8 @@ import pytest
 from pydantic import SecretStr
 
 from app.config import Settings
+from app.scrapers.code360 import Code360Scraper
+from app.scrapers.code360.exceptions import Code360Error
 from app.scrapers.codechef import CodeChefScraper
 from app.scrapers.codechef.exceptions import CodeChefError
 from app.scrapers.codeforces import CodeforcesScraper
@@ -33,7 +35,7 @@ from app.services import (
 )
 from tests.storage.helpers import data
 
-PLATFORMS = ("leetcode", "codechef", "codeforces", "cses", "gfg", "neetcode")
+PLATFORMS = ("leetcode", "codechef", "codeforces", "cses", "gfg", "neetcode", "code360")
 GIST_ID = "g1"
 
 
@@ -337,12 +339,12 @@ async def test_secrets_are_redacted_from_warnings(make_service, adapters, fake):
 
 
 # ---- registry ------------------------------------------------------------------------------
-def test_registry_has_the_six_implemented_adapters():
+def test_registry_has_the_implemented_adapters():
     registry = build_registry()
     assert set(registry) == set(PLATFORMS) and "hackerrank" not in registry
     expected = {
         "leetcode": LeetCodeError, "codechef": CodeChefError, "codeforces": CodeforcesError,
-        "cses": CSESError, "gfg": GFGError, "neetcode": NeetCodeError,
+        "cses": CSESError, "gfg": GFGError, "neetcode": NeetCodeError, "code360": Code360Error,
     }
     for key, base in expected.items():
         assert registry[key].error_types == (base,)
@@ -353,6 +355,7 @@ async def test_registry_factories_build_the_right_adapters():
     classes = {
         "leetcode": LeetCodeScraper, "codechef": CodeChefScraper, "codeforces": CodeforcesScraper,
         "cses": CSESScraper, "gfg": GFGScraper, "neetcode": NeetCodeScraper,
+        "code360": Code360Scraper,
     }
     for key, spec in build_registry().items():
         async with spec.factory(settings) as scraper:
