@@ -1,0 +1,35 @@
+name: Sync push to GitLab
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "**"
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    env:
+      GITLAB_URL: https://oauth2:${{ secrets.GITLAB_TOKEN }}@gitlab.com/tanmaymanish13/unisolve-monorepo.git
+      REF: ${{ github.ref }}
+    steps:
+      - name: Delete ref on GitLab if deleted on GitHub
+        if: github.event.deleted == true
+        run: |
+          git init -q tmp && cd tmp
+          git push "$GITLAB_URL" ":$REF"
+
+      - name: Checkout pushed ref
+        if: github.event.deleted == false
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push delta to GitLab
+        if: github.event.deleted == false
+        run: |
+          git push --force "$GITLAB_URL" "$REF:$REF"
