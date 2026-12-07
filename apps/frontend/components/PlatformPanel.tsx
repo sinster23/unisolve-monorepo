@@ -1,12 +1,22 @@
 "use client";
 
 import type { PlatformState } from "@/lib/use-dashboard-data";
+import { deriveDashboardStats } from "@/lib/derived-stats";
+import { ContestPanel } from "./ContestPanel";
 import DashboardHeader from "./DashboardHeader";
 import { DifficultyBreakdown } from "./DifficultyBreakdown";
 import EmptyState from "./EmptyState";
 import ErrorState from "./ErrorState";
 import RefreshBar from "./RefreshBar";
 import { StatsGrid } from "./StatsGrid";
+
+/** Explains where a platform's easy/medium/hard split comes from, when it is not obvious. */
+function difficultyNoteFor(platform: string, counted: boolean): string | null {
+  if (platform.toLowerCase() === "codeforces") {
+    return "Codeforces has no difficulty labels: problems are bucketed by rating (≤1200 easy, ≤1900 medium, above hard); unrated ones are unclassified.";
+  }
+  return counted ? "Counted from the solved problems in this snapshot." : null;
+}
 
 interface PlatformPanelProps {
   platform: string | null;
@@ -57,6 +67,8 @@ export default function PlatformPanel({ platform, state, onRefresh }: PlatformPa
   }
 
   const metadata = snapshot.metadata;
+  const stats = deriveDashboardStats(snapshot);
+  const difficultyNote = difficultyNoteFor(snapshot.platform, stats.difficulty?.counted ?? false);
   const notices = [
     ...metadata.failed_sections.map((section) => `Could not load: ${section}`),
     ...metadata.warnings,
@@ -100,8 +112,9 @@ export default function PlatformPanel({ platform, state, onRefresh }: PlatformPa
         </section>
       ) : null}
 
-      <StatsGrid statistics={snapshot.statistics} activity={snapshot.activity} />
-      <DifficultyBreakdown statistics={snapshot.statistics} />
+      <StatsGrid stats={stats} />
+      <ContestPanel contest={snapshot.statistics.contest} />
+      <DifficultyBreakdown mix={stats.difficulty} note={difficultyNote} />
     </article>
   );
 }

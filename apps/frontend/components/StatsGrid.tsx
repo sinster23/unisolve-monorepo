@@ -1,58 +1,71 @@
-import type { ActivityCalendar, PlatformStatistics } from "@/lib/types";
+import type { DashboardStats } from "@/lib/derived-stats";
 import { StatCard } from "./StatCard";
 
 export interface StatsGridProps {
-  statistics: PlatformStatistics;
-  activity: ActivityCalendar | null;
+  stats: DashboardStats;
+  /** True on the unified tab, where the numbers span every platform. */
+  combined?: boolean;
 }
 
 /**
- * Chooses useful metrics from the platform response and hides sections a
- * platform does not support, rather than filling the dashboard with dashes.
+ * Shows each metric either as the platform reported it or as calculated from the
+ * snapshot's own data. A tile is hidden only when neither is possible, rather
+ * than filling the dashboard with dashes. Contest figures live in the Arena panel.
  */
-export function StatsGrid({ statistics, activity }: StatsGridProps) {
-  const contest = statistics.contest;
+export function StatsGrid({ stats, combined = false }: StatsGridProps) {
+  const dayNote = stats.daysFromSubmissions ? "from tracked submissions" : null;
+  const scope = combined ? " · any platform" : "";
 
   return (
     <section className="stats-grid" aria-label="Platform statistics">
       <StatCard
-        label="Total solved"
-        value={statistics.total_solved}
-        sublabel="Across all difficulties"
+        label="Problems Conquered"
+        value={stats.solved}
+        sublabel={combined ? "Summed across platforms" : "Across all difficulties"}
         tone="positive"
       />
 
-      {statistics.total_submissions !== null ? (
-        <StatCard label="Submissions" value={statistics.total_submissions} />
+      {stats.attempts !== null ? (
+        <StatCard label="Shots Fired" value={stats.attempts} sublabel="Every attempt, any verdict" />
       ) : null}
 
-      {statistics.accepted_submissions !== null ? (
-        <StatCard label="Accepted" value={statistics.accepted_submissions} />
+      {stats.accepted !== null ? (
+        <StatCard label="Bullseyes" value={stats.accepted} sublabel="Accepted attempts" />
       ) : null}
 
-      {contest?.rating !== null && contest?.rating !== undefined ? (
-        <StatCard label="Contest rating" value={contest.rating} tone="positive" />
-      ) : null}
-
-      {contest?.max_rating !== null && contest?.max_rating !== undefined ? (
-        <StatCard label="Max rating" value={contest.max_rating} />
-      ) : null}
-
-      {contest?.contests_attended !== null && contest?.contests_attended !== undefined ? (
-        <StatCard label="Contests" value={contest.contests_attended} />
-      ) : null}
-
-      {activity?.current_streak !== null && activity?.current_streak !== undefined ? (
+      {stats.hitRate !== null ? (
         <StatCard
-          label="Current streak"
-          value={activity.current_streak}
-          sublabel="days"
+          label="Hit Rate"
+          value={stats.hitRate}
+          suffix="%"
+          sublabel="Bullseyes per shot"
           tone="positive"
         />
       ) : null}
 
-      {activity?.total_active_days !== null && activity?.total_active_days !== undefined ? (
-        <StatCard label="Active days" value={activity.total_active_days} />
+      {stats.streakNow !== null ? (
+        <StatCard
+          label="On Fire"
+          value={stats.streakNow}
+          sublabel={`days in a row${scope}${dayNote ? ` · ${dayNote}` : ""}`}
+          tone="positive"
+        />
+      ) : null}
+
+      {stats.streakBest !== null ? (
+        <StatCard
+          label="Blaze Record"
+          value={stats.streakBest}
+          sublabel={`best run, in days${scope}${dayNote ? ` · ${dayNote}` : ""}`}
+        />
+      ) : null}
+
+      {stats.activeDays !== null ? (
+        <StatCard
+          label="Grind Days"
+          value={stats.activeDays}
+          sublabel={dayNote ?? (combined ? "days with a submission, counted once" : "days with a submission")}
+        />
       ) : null}
     </section>
   );

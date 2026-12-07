@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SakugaTabsElement, SakugaToastElement } from "@/types/sakuga";
 import LoadingScreen from "@/components/LoadingScreen";
+import OverviewPanel from "@/components/OverviewPanel";
 import PlatformPanel from "@/components/PlatformPanel";
 import { useSakugaEvent } from "@/components/useSakugaEvent";
+import { UNIFIED_TAB } from "@/lib/unified-stats";
 import { useDashboardData } from "@/lib/use-dashboard-data";
 
 export default function Home() {
@@ -22,9 +24,12 @@ export default function Home() {
   } = useDashboardData();
 
   // The tab the user picked. The effective tab is derived, so it can never point at a
-  // platform that is not configured.
+  // platform that is not configured. The unified tab comes first and opens by default.
   const [selected, setSelected] = useState<string | null>(null);
-  const active = selected && platforms.includes(selected) ? selected : (platforms[0] ?? null);
+  const active =
+    selected === UNIFIED_TAB || (selected && platforms.includes(selected))
+      ? selected
+      : UNIFIED_TAB;
 
   // The tabs only exist once the dashboard is showing (and are remounted if the platform
   // list changes). Holding the element in state, via a callback ref, makes useSakugaEvent
@@ -94,6 +99,7 @@ export default function Home() {
             <>
               <nav className="platform-tabs" aria-label="Developer platforms">
                 <sakuga-tabs ref={setTabsEl} key={platforms.join(",")} label="Platforms">
+                  <option value={UNIFIED_TAB}>Unified</option>
                   {platforms.map((platform) => (
                     <option key={platform} value={platform}>
                       {platform}
@@ -113,13 +119,23 @@ export default function Home() {
                 ) : null}
               </nav>
 
-              <PlatformPanel
-                platform={active}
-                state={active ? states[active] : undefined}
-                onRefresh={() => {
-                  if (active) void refresh(active);
-                }}
-              />
+              {active === UNIFIED_TAB ? (
+                <OverviewPanel
+                  platforms={platforms}
+                  states={states}
+                  onRefreshAll={() => {
+                    void Promise.all(platforms.map((platform) => refresh(platform)));
+                  }}
+                />
+              ) : (
+                <PlatformPanel
+                  platform={active}
+                  state={active ? states[active] : undefined}
+                  onRefresh={() => {
+                    if (active) void refresh(active);
+                  }}
+                />
+              )}
             </>
           )}
         </>

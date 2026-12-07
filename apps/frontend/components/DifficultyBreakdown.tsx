@@ -1,8 +1,10 @@
+import type { DifficultyMix } from "@/lib/derived-stats";
 import { formatNumber } from "@/lib/format";
-import type { PlatformStatistics } from "@/lib/types";
 
 export interface DifficultyBreakdownProps {
-  statistics: PlatformStatistics;
+  mix: DifficultyMix | null;
+  /** Short caveat shown under the bar, e.g. how the split was produced. */
+  note?: string | null;
 }
 
 interface DifficultySegment {
@@ -11,22 +13,14 @@ interface DifficultySegment {
   value: number;
 }
 
-/** Visual solved-problem distribution for platforms that report difficulty. */
-export function DifficultyBreakdown({ statistics }: DifficultyBreakdownProps) {
-  const values = [
-    statistics.easy_solved,
-    statistics.medium_solved,
-    statistics.hard_solved,
-  ];
+/** Visual solved-problem distribution for platforms that report or imply a difficulty. */
+export function DifficultyBreakdown({ mix, note }: DifficultyBreakdownProps) {
+  // Some platforms (e.g. CodeChef, CSES) give no difficulty at all.
+  if (!mix) return null;
 
-  // Some platforms do not report a difficulty split at all.
-  if (values.every((value) => value === null)) return null;
-
-  const easy = statistics.easy_solved ?? 0;
-  const medium = statistics.medium_solved ?? 0;
-  const hard = statistics.hard_solved ?? 0;
+  const { easy, medium, hard } = mix;
   const knownTotal = easy + medium + hard;
-  const reportedTotal = statistics.total_solved ?? knownTotal;
+  const reportedTotal = mix.total ?? knownTotal;
   const unknown = Math.max(0, reportedTotal - knownTotal);
   const barTotal = Math.max(reportedTotal, knownTotal);
 
@@ -43,8 +37,8 @@ export function DifficultyBreakdown({ statistics }: DifficultyBreakdownProps) {
   return (
     <section className="difficulty" aria-labelledby="difficulty-title">
       <div className="difficulty__header">
-        <h2 id="difficulty-title">Difficulty breakdown</h2>
-        <span>{formatNumber(reportedTotal)} solved</span>
+        <h2 id="difficulty-title">Challenge Mix</h2>
+        <span>{formatNumber(reportedTotal)} conquered</span>
       </div>
 
       <div
@@ -79,6 +73,8 @@ export function DifficultyBreakdown({ statistics }: DifficultyBreakdownProps) {
           </div>
         ))}
       </div>
+
+      {note ? <p className="difficulty__note">{note}</p> : null}
     </section>
   );
 }
