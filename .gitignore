@@ -45,3 +45,6 @@ apps/backend/uv.lock
 pyproject.toml
 src/
 uv.lock
+
+#agent
+.codegraph/
