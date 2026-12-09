@@ -9,6 +9,8 @@ node_modules/
 .next/
 out/
 dist/
+*.tsbuildinfo
+.swc/
 
 # Python
 __pycache__/
@@ -21,6 +23,12 @@ venv/
 .coverage
 htmlcov/
 *.egg-info/
+build/
+
+# Test / lint caches
+coverage/
+.nyc_output/
+.eslintcache
 
 # Live checks: contain real profile data / were used with real credentials
 apps/backend/tests/**/*.json
@@ -34,14 +42,17 @@ Thumbs.db
 # Logs
 *.log
 
-#testing uv files
+#testing uv files (stray `uv init` scaffolding; the backend is set up from requirements.txt)
 apps/backend/.python-version
 apps/backend/README.md
 apps/backend/pyproject.toml
 apps/backend/src/
 apps/backend/uv.lock
-*json
 .python-version
 pyproject.toml
 src/
 uv.lock
+
+#agent
+.codegraph/
+.opencode/

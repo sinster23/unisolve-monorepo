@@ -1,17 +1,21 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, getProfile, loadPlatform } from "./api";
+import { ApiError, getProfile, loadPlatform, type ProfileResult } from "./api";
+import { CACHE_TTL_MS } from "./cache-config";
+import { fetchGistSnapshots, GistSyncError } from "./gist-sync";
 import { readPlatformCache, writePlatformCache, type CachedPlatform } from "./platform-cache";
-import { readProfileCache } from "./profile-cache";
+import { updateProfileCache } from "./profile-cache";
+import { isAdapterExpired } from "./refresh-config";
+import { runWithConcurrency, SYNC_CONCURRENCY } from "./refresh-queue";
 import type { ProfileResponse, RefreshStatus, StoredSnapshot } from "./types";
 
 /**
  * Everything the dashboard shows is loaded before it opens, so tab changes never touch the
  * network.
  *
- *   loading   fetching the profile and any platform that is not in the client cache
- *   finishing every platform is in hand; the loading screen is running its bar out to 100%
+ *   loading   fetching the profile and initial Gist (or fallback) snapshots on a cold start
+ *   finishing initial data is in hand; the loading screen is running its bar out to 100%
  *   ready     the dashboard can be shown (from `finishing`, or straight from a warm cache)
  *   failed    the profile itself could not be loaded
  */
@@ -28,7 +32,7 @@ export interface PlatformState {
   /** Last failure for this platform. An older snapshot may still be present next to it. */
   error: ApiError | null;
 
-  /** A manual "check for updates" is running. */
+  /** A manual or background "check for updates" is running. */
   refreshing: boolean;
 }
 
@@ -76,43 +80,102 @@ function fromCache(entry: CachedPlatform): PlatformState {
   return { ...EMPTY_STATE, snapshot: entry.snapshot, fileUrl: entry.fileUrl };
 }
 
-/** The full set of platform states if every one is cached and fresh, otherwise null. */
-function allFromCache(names: string[]): Record<string, PlatformState> | null {
-  const states: Record<string, PlatformState> = {};
+/** Compares two `updated_at` timestamps; equal instants always return 0 regardless of format. */
+export function compareUpdatedAt(a: string, b: string): number {
+  if (a === b) return 0;
+  const timeA = Date.parse(a);
+  const timeB = Date.parse(b);
+  if (!Number.isNaN(timeA) && !Number.isNaN(timeB)) {
+    return timeA === timeB ? 0 : timeA < timeB ? -1 : 1;
+  }
+  return a < b ? -1 : 1;
+}
+
+function appliedTimestampsFrom(states: Record<string, PlatformState>): Record<string, string> {
+  const timestamps: Record<string, string> = {};
+  for (const [name, state] of Object.entries(states)) {
+    if (state.snapshot) timestamps[name] = state.snapshot.updated_at;
+  }
+  return timestamps;
+}
+
+function gistFileUrl(gistUrl: string, platform: string): string {
+  return `${gistUrl}#file-${encodeURIComponent(platform)}-json`;
+}
+
+function readCachedPlatforms(names: string[]): {
+  cachedStates: Record<string, PlatformState>;
+  cachedCount: number;
+  missing: string[];
+} {
+  if (CACHE_TTL_MS <= 0) {
+    return { cachedStates: {}, cachedCount: 0, missing: [...names] };
+  }
+
+  const cachedStates: Record<string, PlatformState> = {};
+  const missing: string[] = [];
+  let cachedCount = 0;
 
   for (const name of names) {
     const entry = readPlatformCache(name);
-    if (!entry?.fresh) return null;
-    states[name] = fromCache(entry);
+    if (entry) {
+      cachedStates[name] = fromCache(entry);
+      cachedCount += 1;
+    } else {
+      missing.push(name);
+    }
   }
 
-  return states;
+  return { cachedStates, cachedCount, missing };
 }
 
+type GistFetchOutcome =
+  | { kind: "ok"; profile: ProfileResponse; gistUrl: string; snapshots: Record<string, StoredSnapshot> }
+  | { kind: "no_gist"; profile: ProfileResponse }
+  | { kind: "failed"; profile: ProfileResponse };
+
 /**
- * Resolves one platform: a fresh cache entry wins, otherwise ask the backend and cache the
- * answer. Never throws; a failure becomes part of the returned state. If the backend fails
- * but an older copy exists, that copy is kept so the dashboard still has something to show.
+ * Fetches Gist snapshots for `initialProfile`, enforcing Case A/B/C/D rules:
+ * only a confirmed 404 (`not_found`) triggers a forced `/api/profile` re-fetch and one
+ * retry. If the re-fetched profile has `gist_url === null`, the dead cached URL is
+ * cleared via `updateProfileCache` so the caller can continue to backend refreshes.
  */
-async function resolvePlatform(name: string): Promise<PlatformState> {
-  const cached = readPlatformCache(name);
-  if (cached?.fresh) return fromCache(cached);
+async function resolveGistSnapshots(
+  initialProfile: ProfileResponse,
+  isCurrent: () => boolean,
+  onProfileChange: (next: ProfileResponse) => void,
+): Promise<GistFetchOutcome> {
+  if (!initialProfile.gist_url) {
+    return { kind: "no_gist", profile: initialProfile };
+  }
 
   try {
-    const result = await loadPlatform(name);
-    if (result.snapshot) writePlatformCache(name, result.snapshot, result.fileUrl);
-
-    return {
-      snapshot: result.snapshot,
-      fileUrl: result.fileUrl,
-      status: result.response.status,
-      reason: result.response.reason,
-      error: null,
-      refreshing: false,
-    };
+    const snapshots = await fetchGistSnapshots(initialProfile.gist_url);
+    return { kind: "ok", profile: initialProfile, gistUrl: initialProfile.gist_url, snapshots };
   } catch (error) {
-    const failure = ApiError.from(error);
-    return cached ? { ...fromCache(cached), error: failure } : { ...EMPTY_STATE, error: failure };
+    if (!isCurrent()) return { kind: "failed", profile: initialProfile };
+    if (!(error instanceof GistSyncError) || error.kind !== "not_found") {
+      return { kind: "failed", profile: initialProfile };
+    }
+
+    let nextProfile = initialProfile;
+    try {
+      const refreshed = await getProfile({ force: true });
+      if (!isCurrent()) return { kind: "failed", profile: initialProfile };
+
+      nextProfile = refreshed.profile;
+      onProfileChange(nextProfile);
+
+      if (!nextProfile.gist_url) {
+        updateProfileCache(nextProfile);
+        return { kind: "no_gist", profile: nextProfile };
+      }
+
+      const retrySnapshots = await fetchGistSnapshots(nextProfile.gist_url);
+      return { kind: "ok", profile: nextProfile, gistUrl: nextProfile.gist_url, snapshots: retrySnapshots };
+    } catch {
+      return { kind: "failed", profile: nextProfile };
+    }
   }
 }
 
@@ -126,78 +189,318 @@ export function useDashboardData(): DashboardData {
 
   // Bumped for every load and on unmount, so a superseded load never writes state.
   const runRef = useRef(0);
+  const phaseRef = useRef<DashboardPhase>("loading");
+  const lastAppliedRef = useRef<Record<string, string>>({});
+
+  const updatePhase = useCallback((next: DashboardPhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
+  const updateProfile = useCallback((next: ProfileResponse | null) => {
+    setProfile(next);
+  }, []);
+
+  const applySnapshot = useCallback(
+    (
+      name: string,
+      snapshot: StoredSnapshot | null,
+      fileUrl: string | null,
+      options: {
+        allowEqual: boolean;
+        status: RefreshStatus | null;
+        reason: string | null;
+        clearRefreshing?: boolean;
+      },
+    ) => {
+      const currentApplied = lastAppliedRef.current[name];
+      const isStale =
+        snapshot !== null &&
+        currentApplied !== undefined &&
+        (options.allowEqual
+          ? compareUpdatedAt(snapshot.updated_at, currentApplied) < 0
+          : compareUpdatedAt(snapshot.updated_at, currentApplied) <= 0);
+
+      if (isStale) {
+        if (options.clearRefreshing) {
+          setStates((prev) => ({
+            ...prev,
+            [name]: { ...(prev[name] ?? EMPTY_STATE), refreshing: false },
+          }));
+        }
+        return;
+      }
+
+      if (snapshot) {
+        lastAppliedRef.current[name] = snapshot.updated_at;
+        writePlatformCache(name, snapshot, fileUrl);
+      }
+
+      setStates((prev) => {
+        const before = prev[name] ?? EMPTY_STATE;
+        return {
+          ...prev,
+          [name]: {
+            snapshot: snapshot ?? before.snapshot,
+            fileUrl: fileUrl ?? before.fileUrl,
+            status: options.status,
+            reason: options.reason,
+            error: null,
+            refreshing: options.clearRefreshing ? false : before.refreshing,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const refreshForRun = useCallback(
+    async (name: string, run: number) => {
+      if (run !== runRef.current) return;
+      setStates((prev) => ({
+        ...prev,
+        [name]: { ...(prev[name] ?? EMPTY_STATE), refreshing: true, error: null },
+      }));
+
+      try {
+        const result = await loadPlatform(name);
+        if (run !== runRef.current) return;
+
+        applySnapshot(name, result.snapshot, result.fileUrl, {
+          allowEqual: true,
+          status: result.response.status,
+          reason: result.response.reason,
+          clearRefreshing: true,
+        });
+      } catch (error) {
+        if (run !== runRef.current) return;
+        const failure = ApiError.from(error);
+        setStates((prev) => ({
+          ...prev,
+          [name]: { ...(prev[name] ?? EMPTY_STATE), refreshing: false, error: failure },
+        }));
+      }
+    },
+    [applySnapshot],
+  );
+
+  const refresh = useCallback(
+    (name: string) => refreshForRun(name, runRef.current),
+    [refreshForRun],
+  );
+
+  const applyGistSnapshotsFor = useCallback(
+    (
+      names: string[],
+      gistUrl: string,
+      gistSnapshots: Record<string, StoredSnapshot>,
+      initialStates?: Record<string, PlatformState>,
+    ): { appliedCount: number; selectedSnapshots: Record<string, StoredSnapshot | undefined> } => {
+      const selectedSnapshots: Record<string, StoredSnapshot | undefined> = {};
+      let appliedCount = 0;
+
+      for (const name of names) {
+        const baseline = initialStates?.[name]?.snapshot ?? undefined;
+        selectedSnapshots[name] = baseline;
+
+        const gistSnapshot = Object.hasOwn(gistSnapshots, name) ? gistSnapshots[name] : undefined;
+        if (!gistSnapshot) continue;
+
+        appliedCount += 1;
+        if (!baseline || compareUpdatedAt(gistSnapshot.updated_at, baseline.updated_at) > 0) {
+          selectedSnapshots[name] = gistSnapshot;
+        }
+        applySnapshot(name, gistSnapshot, gistFileUrl(gistUrl, name), {
+          allowEqual: false,
+          status: null,
+          reason: null,
+        });
+      }
+
+      return { appliedCount, selectedSnapshots };
+    },
+    [applySnapshot],
+  );
+
+  const refreshPool = useCallback(
+    async (names: string[], run: number, isCurrent: () => boolean) => {
+      if (names.length === 0) return;
+      await runWithConcurrency(
+        names.map((name) => async () => {
+          if (!isCurrent()) return;
+          await refreshForRun(name, run);
+        }),
+        SYNC_CONCURRENCY,
+      );
+    },
+    [refreshForRun],
+  );
 
   const start = useCallback(async () => {
     const run = (runRef.current += 1);
-    const isCurrent = () => run === runRef.current;
+    const isCurrent = () => run === runRef.current && phaseRef.current !== "failed";
 
-    setPhase("loading");
+    updatePhase("loading");
     setProfileError(null);
     setLoadErrors([]);
     setProgress({ done: 0, total: 0, fraction: 0 });
+    lastAppliedRef.current = {};
 
-    // Warm cache: the profile and every platform are already here and fresh, so there is
-    // nothing to wait for. Open the dashboard directly, without the loading screen.
-    const cachedProfile = readProfileCache();
-    if (cachedProfile) {
-      const cachedStates = allFromCache(cachedProfile.configured_platforms);
-      if (cachedStates) {
-        setProfile(cachedProfile);
-        setStates(cachedStates);
-        setPhase("ready");
-        return;
-      }
-    }
-
-    // Cold or partly warm cache: load whatever is missing, then show everything at once.
-    let loadedProfile: ProfileResponse;
+    let profileResult: ProfileResult;
     try {
-      loadedProfile = cachedProfile ?? (await getProfile()).profile;
+      profileResult = await getProfile();
     } catch (error) {
-      if (!isCurrent()) return;
+      if (run !== runRef.current) return;
       setProfileError(ApiError.from(error));
-      setPhase("failed");
+      updatePhase("failed");
       return;
     }
     if (!isCurrent()) return;
 
-    const names = loadedProfile.configured_platforms;
-    setProgress({ done: 0, total: names.length, fraction: PROFILE_SHARE });
+    let activeProfile = profileResult.profile;
+    const names = activeProfile.configured_platforms;
 
-    const results: Record<string, PlatformState> = {};
-    let done = 0;
-
-    await Promise.all(
-      names.map(async (name) => {
-        results[name] = await resolvePlatform(name);
-        done += 1;
-        if (isCurrent()) {
-          setProgress({
-            done,
-            total: names.length,
-            fraction: PROFILE_SHARE + (1 - PROFILE_SHARE) * (done / names.length),
-          });
-        }
-      }),
-    );
-    if (!isCurrent()) return;
-
-    // The first successful collection creates the Gist, so a profile loaded before it has no
-    // Gist link yet. Look again now so the link (and the profile cache) are up to date.
-    if (!loadedProfile.gist_url) {
-      try {
-        loadedProfile = (await getProfile({ force: true })).profile;
-      } catch {
-        /* keep the profile we already have */
-      }
-      if (!isCurrent()) return;
+    if (names.length === 0) {
+      updateProfile(activeProfile);
+      setStates({});
+      updatePhase(profileResult.fromCache ? "ready" : "finishing");
+      return;
     }
 
-    setProfile(loadedProfile);
-    setStates(results);
-    setLoadErrors(names.filter((name) => results[name]?.error));
-    setPhase("finishing");
-  }, []);
+    const { cachedStates, cachedCount, missing } = readCachedPlatforms(names);
+
+    if (cachedCount > 0) {
+      // Warm start: populate from cache immediately, then show loading screen for min 3s.
+      lastAppliedRef.current = appliedTimestampsFrom(cachedStates);
+      updateProfile(activeProfile);
+      setStates(cachedStates);
+      updatePhase("finishing"); // Show loading screen; finishLoading() will move to "ready" after 3s gate.
+
+      const cachedExpired = names.filter((name) => isAdapterExpired(cachedStates[name]?.snapshot));
+      if (missing.length === 0 && cachedExpired.length === 0) {
+        // Nothing to refresh in background; loading screen will just run its 3s minimum.
+        return;
+      }
+
+      // Run Gist reconciliation and any still-expired backend refreshes in the background
+      // so warm cache rendering and reload() never block on network calls.
+      void (async () => {
+        const gistResult = await resolveGistSnapshots(activeProfile, isCurrent, updateProfile);
+        if (!isCurrent()) return;
+        const targetNames = gistResult.profile.configured_platforms;
+
+        if (gistResult.kind === "failed") {
+          // Keep local cached data; only fetch adapters that have no local data at all.
+          const uncached = targetNames.filter((name) => !cachedStates[name]?.snapshot);
+          await refreshPool(uncached, run, isCurrent);
+          return;
+        }
+
+        let selectedSnapshots: Record<string, StoredSnapshot | undefined>;
+        if (gistResult.kind === "ok") {
+          ({ selectedSnapshots } = applyGistSnapshotsFor(
+            targetNames,
+            gistResult.gistUrl,
+            gistResult.snapshots,
+            cachedStates,
+          ));
+        } else {
+          selectedSnapshots = Object.fromEntries(
+            targetNames.map((name) => [name, cachedStates[name]?.snapshot ?? undefined]),
+          );
+        }
+
+        const toRefresh = targetNames.filter((name) => isAdapterExpired(selectedSnapshots[name]));
+        await refreshPool(toRefresh, run, isCurrent);
+      })();
+      return;
+    }
+
+    // --- Cold Start (no cache) -----------------------------------------------
+    setProgress({ done: 0, total: names.length, fraction: PROFILE_SHARE });
+
+    const gistResult = await resolveGistSnapshots(activeProfile, isCurrent, updateProfile);
+    if (!isCurrent()) return;
+    activeProfile = gistResult.profile;
+    const targetNames = activeProfile.configured_platforms;
+    updateProfile(activeProfile);
+
+    if (targetNames.length === 0) {
+      setStates({});
+      setProgress({ done: 0, total: 0, fraction: 1 });
+      updatePhase("finishing");
+      return;
+    }
+
+    if (gistResult.kind === "ok") {
+      const { appliedCount, selectedSnapshots } = applyGistSnapshotsFor(
+        targetNames,
+        gistResult.gistUrl,
+        gistResult.snapshots,
+      );
+      const expired = targetNames.filter((name) => isAdapterExpired(selectedSnapshots[name]));
+
+      if (appliedCount > 0 || expired.length === 0) {
+        setProgress({ done: targetNames.length, total: targetNames.length, fraction: 1 });
+        setLoadErrors([]);
+        updatePhase("finishing");
+
+        if (expired.length > 0) {
+          void refreshPool(expired, run, isCurrent);
+        }
+        return;
+      }
+    }
+
+    // Backend fallback (Gist unreachable, 404->null-URL, no Gist URL, or empty Gist):
+    // fetch configured platforms via the bounded concurrency pool with load progress.
+    setProgress({ done: 0, total: targetNames.length, fraction: PROFILE_SHARE });
+    let done = 0;
+    const failedPlatforms: string[] = [];
+
+    await runWithConcurrency(
+      targetNames.map((name) => async () => {
+        if (!isCurrent()) return;
+        try {
+          const result = await loadPlatform(name);
+          if (!isCurrent()) return;
+
+          applySnapshot(name, result.snapshot, result.fileUrl, {
+            allowEqual: true,
+            status: result.response.status,
+            reason: result.response.reason,
+            clearRefreshing: true,
+          });
+        } catch (error) {
+          if (!isCurrent()) return;
+          failedPlatforms.push(name);
+          const failure = ApiError.from(error);
+          setStates((prev) => ({
+            ...prev,
+            [name]: { ...(prev[name] ?? EMPTY_STATE), refreshing: false, error: failure },
+          }));
+        } finally {
+          if (isCurrent()) {
+            done += 1;
+            setProgress({
+              done,
+              total: targetNames.length,
+              fraction: PROFILE_SHARE + (1 - PROFILE_SHARE) * (done / targetNames.length),
+            });
+          }
+        }
+      }),
+      SYNC_CONCURRENCY,
+    );
+
+    if (!isCurrent()) return;
+    setLoadErrors(failedPlatforms);
+    updatePhase("finishing");
+  }, [applyGistSnapshotsFor, applySnapshot, refreshPool, updatePhase, updateProfile]);
+
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
 
   useEffect(() => {
     void start();
@@ -208,39 +511,6 @@ export function useDashboardData(): DashboardData {
 
   const finishLoading = useCallback(() => {
     setPhase((current) => (current === "finishing" ? "ready" : current));
-  }, []);
-
-  const refresh = useCallback(async (name: string) => {
-    setStates((prev) => ({
-      ...prev,
-      [name]: { ...(prev[name] ?? EMPTY_STATE), refreshing: true, error: null },
-    }));
-
-    try {
-      const result = await loadPlatform(name);
-      if (result.snapshot) writePlatformCache(name, result.snapshot, result.fileUrl);
-
-      setStates((prev) => {
-        const before = prev[name] ?? EMPTY_STATE;
-        return {
-          ...prev,
-          [name]: {
-            snapshot: result.snapshot ?? before.snapshot,
-            fileUrl: result.fileUrl ?? before.fileUrl,
-            status: result.response.status,
-            reason: result.response.reason,
-            error: null,
-            refreshing: false,
-          },
-        };
-      });
-    } catch (error) {
-      const failure = ApiError.from(error);
-      setStates((prev) => ({
-        ...prev,
-        [name]: { ...(prev[name] ?? EMPTY_STATE), refreshing: false, error: failure },
-      }));
-    }
   }, []);
 
   return {

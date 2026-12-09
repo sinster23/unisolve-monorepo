@@ -39,13 +39,21 @@ export function readProfileCache(): ProfileResponse | null {
   }
 }
 
-export function writeProfileCache(profile: ProfileResponse): void {
-  if (!profile.gist_url || TTL_MS <= 0) return;
+/**
+ * Unconditionally persists the profile (including `gist_url === null`), overwriting any
+ * stale or dead cached URL during forced profile refreshes.
+ */
+export function updateProfileCache(profile: ProfileResponse): void {
   try {
     storage()?.setItem(KEY, JSON.stringify({ savedAt: Date.now(), profile } satisfies Entry));
   } catch {
     /* quota or blocked storage: caching is best-effort */
   }
+}
+
+export function writeProfileCache(profile: ProfileResponse): void {
+  if (!profile.gist_url || TTL_MS <= 0) return;
+  updateProfileCache(profile);
 }
 
 export function clearProfileCache(): void {

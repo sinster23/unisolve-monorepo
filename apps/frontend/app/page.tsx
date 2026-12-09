@@ -98,7 +98,11 @@ export default function Home() {
           ) : (
             <>
               <nav className="platform-tabs" aria-label="Developer platforms">
-                <sakuga-tabs ref={setTabsEl} key={platforms.join(",")} label="Platforms">
+                <sakuga-tabs
+                  ref={(el) => setTabsEl(el as SakugaTabsElement | null)}
+                  key={platforms.join(",")}
+                  label="Platforms"
+                >
                   <option value={UNIFIED_TAB}>Unified</option>
                   {platforms.map((platform) => (
                     <option key={platform} value={platform}>
