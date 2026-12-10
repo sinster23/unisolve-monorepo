@@ -53,7 +53,7 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
 
 def configured_platforms(s: Settings) -> list[str]:
     flags = {
-        "leetcode": bool(s.leetcode_username),
+        "leetcode": bool(s.leetcode_username) or s.has_leetcode_credentials,
         "codechef": bool(s.codechef_username),
         "codeforces": bool(s.codeforces_username),
         "cses": bool(s.cses_username),

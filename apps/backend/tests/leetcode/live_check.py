@@ -1,8 +1,8 @@
 """One-shot live check for the LeetCode adapter.
 
-Reads LEETCODE_USERNAME / LEETCODE_SESSION / LEETCODE_CSRF_TOKEN from the root
-.env, runs fetch_all(), and writes everything needed for verification to
-tests/leetcode/live_output.json:
+Reads LEETCODE_USERNAME / LEETCODE_PASSWORD or LEETCODE_SESSION / LEETCODE_CSRF_TOKEN
+from the root .env, runs fetch_all(), and writes everything needed for
+verification to tests/leetcode/live_output.json:
 
   - the normalized PlatformData
   - the raw (pre-normalization) GraphQL `data` of every request made
@@ -81,7 +81,7 @@ def run_checks(data) -> list[dict]:
 
 async def main() -> int:
     settings = get_settings()
-    print(f"Username configured : {bool(settings.leetcode_username)}")
+    print(f"Username configured : {bool(settings.leetcode_username)} (else detected from the session)")
     print(f"Credentials present : {settings.has_leetcode_credentials}")
 
     raw: list[dict] = []
@@ -114,7 +114,12 @@ async def main() -> int:
     result["raw_requests"] = raw
     text = json.dumps(result, indent=2, ensure_ascii=False)
 
-    for secret in (settings.leetcode_session, settings.leetcode_csrf_token):
+    for secret in (
+        settings.leetcode_password,
+        settings.leetcode_session,
+        settings.leetcode_csrf_token,
+        settings.leetcode_client_secret,
+    ):
         if secret and secret.get_secret_value() and secret.get_secret_value() in text:
             print("ABORTED: output contained a credential value; nothing was written.")
             return 2

@@ -8,6 +8,7 @@ from app.models.common import (
     ActivityCalendar,
     ContestStatistics,
     Difficulty,
+    PlatformData,
     PlatformStatistics,
     SolvedProblem,
     Submission,
@@ -218,4 +219,186 @@ def normalize_contest(response: ContestResponse) -> ContestStatistics:
         max_rating=_round_rating(max(ratings)) if ratings else None,
         rank_title=badge,
         contests_attended=contests_attended,
+    )
+
+
+# ---- merge (incremental crawls) ------------------------------------------------
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _solved_key(problem: SolvedProblem) -> str:
+    """Join key mirroring normalize_solved_problems' dedup key.
+
+    normalize_solved_problems keys each question by ``title_slug or frontend_id or
+    title`` (slug first). A normalized SolvedProblem keeps the slug inside
+    ``problem_url`` and the frontend id in ``problem_id``, so this checks the URL slug
+    first, then the id, then the title. The two schemes only differ when one field is
+    absent (e.g. a null frontendId on one side) — checking the slug first keeps a stored
+    problem and a fresh copy on the same key in that case instead of duplicating it.
+    """
+    if problem.problem_url:
+        slug = str(problem.problem_url).rstrip("/").split("/")[-1]
+        if slug:
+            return slug
+    if problem.problem_id:
+        return problem.problem_id
+    return problem.title
+
+
+def merge_solved_problems(
+    previous: list[SolvedProblem], fresh: list[SolvedProblem]
+) -> tuple[list[SolvedProblem], list[str]]:
+    """Merge fresh solved problems into previous solved problems.
+
+    first_submitted_at is fixed forever: min(prev, fresh).
+    last_submitted_at can only move forward: max(prev, fresh).
+    """
+    warnings: list[str] = []
+    by_key = {_solved_key(p): p for p in previous}
+    merged = {_solved_key(p): p for p in previous}
+
+    for problem in fresh:
+        key = _solved_key(problem)
+        old = by_key.get(key)
+        if old is None:
+            merged[key] = problem
+            continue
+        # first_submitted_at: keep the earliest
+        first = old.first_submitted_at
+        if problem.first_submitted_at is not None:
+            first = (
+                min(first, problem.first_submitted_at)
+                if first is not None
+                else problem.first_submitted_at
+            )
+            if old.first_submitted_at is not None and first < old.first_submitted_at:
+                warnings.append(
+                    f"{key}: first_submitted_at healed to earlier time {first.isoformat()}"
+                )
+        # last_submitted_at: keep the latest
+        last = max(
+            (t for t in (old.last_submitted_at, problem.last_submitted_at) if t),
+            default=None,
+        )
+        merged[key] = problem.model_copy(
+            update={
+                "first_submitted_at": first,
+                "last_submitted_at": last,
+                "title": problem.title or old.title,
+                "problem_url": problem.problem_url or old.problem_url,
+                "topics": problem.topics or old.topics,
+                "difficulty": problem.difficulty if problem.difficulty != Difficulty.UNKNOWN else old.difficulty,
+            }
+        )
+    out = sorted(
+        merged.values(),
+        key=lambda p: p.last_submitted_at or p.first_submitted_at or _EPOCH,
+        reverse=True,
+    )
+    return out, warnings
+
+
+def merge_submissions(
+    previous: list[Submission], fresh: list[Submission]
+) -> tuple[list[Submission], int]:
+    """Union by submission_id, newest first. Returns (merged, added count).
+
+    LeetCode's recentSubmissionList(limit=20) is unpaginated, so colliding IDs
+    can occur on every run. We dedupe by keeping the freshest row.
+    """
+    merged = {s.submission_id: s for s in previous}
+    added = len({s.submission_id for s in fresh} - set(merged))
+    for s in fresh:
+        merged[s.submission_id] = s
+    out = sorted(merged.values(), key=lambda s: s.submitted_at or _EPOCH, reverse=True)
+    return out, added
+
+
+def merge_platform_data(
+    previous: PlatformData, fresh: PlatformData, *, since: str
+) -> PlatformData:
+    """Merge an incremental walk into the stored snapshot.
+
+    `fresh` holds only the problems/submissions newer than the snapshot,
+    so lists are merged and statistics are taken from the fresh profile
+    (which has the complete server-side totals), with fallbacks to the
+    previous snapshot when the fresh profile query failed.
+    """
+    merged_submissions, added = merge_submissions(
+        previous.recent_submissions, fresh.recent_submissions
+    )
+    merged_solved, merge_warnings = merge_solved_problems(
+        previous.solved_problems, fresh.solved_problems
+    )
+
+    # LeetCode's profile query returns complete server-side totals.
+    # Use fresh statistics (from the profile query) as the primary source,
+    # falling back to previous snapshot where the fresh profile failed.
+    fresh_stats = fresh.statistics or PlatformStatistics()
+    prev_stats = previous.statistics or PlatformStatistics()
+
+    # total_solved is LeetCode's "Total Solved" (the profile's count, the number the progress
+    # page shows), so the profile is the authoritative source. Fall back to the stored value
+    # when the fresh profile failed, and only count the merged list as a last resort. In a
+    # healthy snapshot this equals len(merged_solved) — the invariant the live checks assert.
+    if fresh_stats.total_solved is not None:
+        total_solved = fresh_stats.total_solved
+    elif prev_stats.total_solved is not None:
+        total_solved = prev_stats.total_solved
+    else:
+        total_solved = len(merged_solved)
+
+    statistics = PlatformStatistics(
+        total_solved=total_solved,
+        easy_solved=fresh_stats.easy_solved if fresh_stats.easy_solved is not None else prev_stats.easy_solved,
+        medium_solved=fresh_stats.medium_solved if fresh_stats.medium_solved is not None else prev_stats.medium_solved,
+        hard_solved=fresh_stats.hard_solved if fresh_stats.hard_solved is not None else prev_stats.hard_solved,
+        total_submissions=fresh_stats.total_submissions if fresh_stats.total_submissions is not None else prev_stats.total_submissions,
+        accepted_submissions=fresh_stats.accepted_submissions if fresh_stats.accepted_submissions is not None else prev_stats.accepted_submissions,
+        language_stats=fresh_stats.language_stats if fresh_stats.language_stats else prev_stats.language_stats,
+        topic_stats=fresh_stats.topic_stats if fresh_stats.topic_stats else prev_stats.topic_stats,
+        contest=fresh_stats.contest or prev_stats.contest,
+    )
+
+    # Activity: use the fresh calendar only when the whole multi-year walk succeeded;
+    # a partial year must not overwrite the complete stored activity.
+    if fresh.activity is not None and "calendar_history" not in fresh.metadata.failed_sections:
+        activity = fresh.activity
+    else:
+        activity = previous.activity
+
+    meta = fresh.metadata.model_copy(deep=True)
+    if activity is previous.activity and activity is not None:
+        # We reused the stored (complete) calendar, so the missing fresh year is not a real
+        # gap: drop it from failed_sections (keep the warning), or is_complete flips false and
+        # the store rejects the whole refresh, freezing the snapshot.
+        meta.failed_sections = [s for s in meta.failed_sections if s != "calendar_history"]
+
+    new_solved = len(merged_solved) - len(previous.solved_problems)
+    meta.warnings = [
+        *(w for w in meta.warnings if not w.startswith("incremental fetch:")),
+        f"incremental fetch: {new_solved} newly solved problems since {since} ({added} new submissions)",
+        *merge_warnings,
+    ]
+
+    # The stored solved_problems list must contain ALL solved problems: a healthy merge ends
+    # with len(merged_solved) == the profile's "Total Solved". A delta walk only fetches
+    # problems NEWER than the marker, so it cannot close a gap that sits BELOW the marker;
+    # record a warning when the merged list falls short. fetch_all reacts to this by
+    # re-walking the full history (a PARTIAL status cannot replace a stored COMPLETE snapshot,
+    # so the heal must happen in the fetch, not by downgrading the status here).
+    if len(merged_solved) < total_solved:
+        meta.warnings.append(
+            f"stored history holds {len(merged_solved)} solved problems but the profile "
+            f"reports {total_solved}"
+        )
+
+    return fresh.model_copy(
+        update={
+            "statistics": statistics,
+            "solved_problems": merged_solved,
+            "recent_submissions": merged_submissions,
+            "activity": activity,
+            "metadata": meta,
+        }
     )

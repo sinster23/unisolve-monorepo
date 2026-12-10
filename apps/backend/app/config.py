@@ -19,9 +19,18 @@ class Settings(BaseSettings):
         extra="ignore",  # .env also holds settings for other providers
     )
 
+    # Option 1: LEETCODE_USERNAME (handle or email) + LEETCODE_PASSWORD.
+    # Option 2: LEETCODE_SESSION + LEETCODE_CSRF_TOKEN cookies.
+    # When both are set, password login wins; LEETCODE_USERNAME alone scrapes public data.
     leetcode_username: str | None = None
+    leetcode_password: SecretStr | None = None
     leetcode_session: SecretStr | None = None
     leetcode_csrf_token: SecretStr | None = None
+    leetcode_client_id: str = "ygJF62H9xIg1dFw8d4xbshx5Ehn7M8sCnA69Y8IR"
+    leetcode_client_secret: SecretStr = SecretStr(
+        "pbkdf2_sha256$260000$Lr0ac7biEMTuY3U0E2tbij$"
+        "uMOVgNwbRO0wW++bubifGi7+gelfkT4eMyeyzDeIZfQ="
+    )
     cses_username: str | None = None
     cses_password: SecretStr | None = None
     codeforces_username: str | None = None
@@ -62,12 +71,19 @@ class Settings(BaseSettings):
 
     @property
     def has_leetcode_credentials(self) -> bool:
-        """True when both values are present. Says nothing about validity:
-        that is only known once an authenticated request is made."""
-        return all(
+        """True when username+password or session+CSRF cookies are present.
+        Says nothing about validity until an authenticated request is made."""
+        has_login = bool(
+            self.leetcode_username
+            and self.leetcode_username.strip()
+            and self.leetcode_password is not None
+            and self.leetcode_password.get_secret_value().strip()
+        )
+        has_cookies = all(
             secret is not None and secret.get_secret_value().strip()
             for secret in (self.leetcode_session, self.leetcode_csrf_token)
         )
+        return has_login or has_cookies
 
     @property
     def has_cses_credentials(self) -> bool:
