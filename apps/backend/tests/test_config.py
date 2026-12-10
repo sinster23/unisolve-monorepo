@@ -57,3 +57,53 @@ def test_code360_not_configured_when_either_cookie_missing():
     assert s.is_platform_configured("code360") is False
     s = Settings(github_token=SecretStr("t"), _env_file=None)
     assert s.is_platform_configured("code360") is False
+
+
+def test_leetcode_configured_by_credentials_alone():
+    # LEETCODE_USERNAME is optional: without it the handle is detected from the
+    # session, so cookies alone must mark the platform configured.
+    s = Settings(
+        github_token=SecretStr("t"),
+        leetcode_session=SecretStr("s"),
+        leetcode_csrf_token=SecretStr("c"),
+        _env_file=None,
+    )
+    assert s.has_leetcode_credentials is True
+    assert s.is_platform_configured("leetcode") is True
+
+
+def test_leetcode_configured_by_username_and_password():
+    s = Settings(
+        github_token=SecretStr("t"),
+        leetcode_username="u",
+        leetcode_password=SecretStr("p"),
+        _env_file=None,
+    )
+    assert s.has_leetcode_credentials is True
+    assert s.is_platform_configured("leetcode") is True
+
+
+def test_leetcode_password_alone_is_not_configured():
+    s = Settings(github_token=SecretStr("t"), leetcode_password=SecretStr("p"), _env_file=None)
+    assert s.has_leetcode_credentials is False
+    assert s.is_platform_configured("leetcode") is False
+
+
+def test_leetcode_client_defaults_and_overrides():
+    default_s = Settings(_env_file=None)
+    assert default_s.leetcode_client_id == "ygJF62H9xIg1dFw8d4xbshx5Ehn7M8sCnA69Y8IR"
+    assert default_s.leetcode_client_secret.get_secret_value().startswith("pbkdf2_sha256$")
+
+    custom_s = Settings(
+        leetcode_client_id="cid",
+        leetcode_client_secret=SecretStr("csec"),
+        _env_file=None,
+    )
+    assert custom_s.leetcode_client_id == "cid"
+    assert custom_s.leetcode_client_secret.get_secret_value() == "csec"
+
+
+def test_leetcode_not_configured_without_username_or_credentials():
+    s = Settings(github_token=SecretStr("t"), _env_file=None)
+    assert s.has_leetcode_credentials is False
+    assert s.is_platform_configured("leetcode") is False
