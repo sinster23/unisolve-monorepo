@@ -117,26 +117,35 @@ class SolvedProblemsResponse(_LC):
     )
 
 
-# ---- E. recent submissions ---------------------------------------------------
+# ---- E. submissions ----------------------------------------------------------
 class RecentSubmission(_LC):
+    """One submission row of the authenticated submission history (newest first
+    within a page); only that query returns frontendId (the problem number)."""
+
     id: StrId
     title: str
     title_slug: str | None = Field(None, alias="titleSlug")
+    frontend_id: StrId | None = Field(None, alias="frontendId")
     timestamp: int | None = None  # unix seconds, delivered as a string
     status_display: str | None = Field(None, alias="statusDisplay")
     lang: str | None = None
 
 
-class RecentSubmissionsResponse(_LC):
-    recent_submission_list: Annotated[
-        list[RecentSubmission], BeforeValidator(_none_to_list)
-    ] = Field(default_factory=list, alias="recentSubmissionList")
+class SubmissionListPage(_LC):
+    """One page of the SIGNED-IN user's submission history (newest first).
+
+    The server returns at most 20 rows per request and ignores a larger `limit`,
+    so the walk advances one page at a time by `offset`.
+    """
+
+    has_next: bool = Field(False, alias="hasNext")
+    submissions: Annotated[list[RecentSubmission], BeforeValidator(_none_to_list)] = Field(
+        default_factory=list
+    )
 
 
-class RecentAcceptedResponse(_LC):
-    recent_ac_submission_list: Annotated[
-        list[RecentSubmission], BeforeValidator(_none_to_list)
-    ] = Field(default_factory=list, alias="recentAcSubmissionList")
+class SubmissionListResponse(_LC):
+    submission_list: SubmissionListPage | None = Field(None, alias="submissionList")
 
 
 # ---- F. calendar -------------------------------------------------------------

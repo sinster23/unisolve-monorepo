@@ -2,13 +2,16 @@
 
 Run from apps/backend:   pytest tests/leetcode/test_leetcode_incremental.py
 
-LeetCode differs from the other adapters in one key way: the recent-submissions feed is
-unpaginated (at most 20 rows), so lifetime totals (total_submissions, accepted_submissions,
-language_stats, topic_stats) can ONLY come from the profile query. These tests pin that
-contract down: an incremental merge must keep the profile's lifetime totals, not recompute
-them from the 20-row feed.
+LeetCode differs from the other adapters in one key way: the FULL submission history comes
+from the authenticated `submissionList` query (the public feed is gone), paginated with up
+to LEETCODE_CONCURRENCY page requests in flight on a fresh build/rebuild and topped up by
+count on incremental runs, whose delta walks are sequential. Lifetime totals
+(total_submissions, accepted_submissions, language_stats, topic_stats) come ONLY from
+the profile query. These tests pin that contract down: an incremental merge must keep
+the profile's lifetime totals, not recompute them from the walked window.
 """
 
+import asyncio
 import json
 from datetime import datetime, timezone
 
@@ -40,6 +43,8 @@ from app.scrapers.leetcode.exceptions import (
 from app.scrapers.leetcode.models import SolvedQuestion
 from app.scrapers.leetcode.normalizer import (
     _solved_key,
+    enrich_solved_problems_with_submissions,
+    is_ignored_submission,
     merge_platform_data,
     merge_solved_problems,
     merge_submissions,
@@ -130,7 +135,7 @@ def profile_data(
     }
 
 
-def recent_item(
+def submission_item(
     sub_id: str,
     title: str,
     slug: str | None = None,
@@ -138,16 +143,23 @@ def recent_item(
     ts: int = 0,
     status: str = "Accepted",
     lang: str = "Python",
+    frontend_id: str | int | None = None,
 ) -> dict:
-    """One raw `recentSubmissionList[]` entry."""
+    """One raw `submissionList.submissions[]` entry (the authenticated history)."""
     return {
         "id": sub_id,
         "title": title,
         "titleSlug": slug,
+        "frontendId": frontend_id,
         "timestamp": ts,
         "statusDisplay": status,
         "lang": lang,
     }
+
+
+def submission_page(rows: list[dict], *, has_next: bool = False) -> dict:
+    """One raw `submissionList` page."""
+    return {"hasNext": has_next, "submissions": rows}
 
 
 def calendar_data(
@@ -175,8 +187,20 @@ def contest_data(*, rating: float | None = None, attended: int = 0) -> dict:
 class FakeLeetCodeClient:
     """Replays LeetCode's GraphQL `data` payloads, dispatching on the query text.
 
-    Solved pages are served sequentially (one per request), mirroring the real client
-    where the scraper advances `skip`; `solved_requests` records the `skip` it asked for.
+    Both paginated walks are dispatched by OFFSET, mirroring the real server: page i
+    serves the rows starting at the cumulative row count of the pages before it, a
+    request inside a page gets that page's remaining rows, and a request at or past
+    the end gets an explicit end-of-history page. The pages describe ONE server
+    history -- every walk (delta, heal, fresh rebuild) reads the same offsets.
+
+    `solved_requests`/`submission_requests` record the offset of every SUCCESSFUL
+    page request; `solved_attempts`/`submission_attempts` record every attempt,
+    including the retries a failing offset burns through. `fail_solved_from` /
+    `fail_submissions_from` are OFFSETS: every attempt at or beyond one fails.
+    `flaky_solved`/`flaky_submissions` map an offset to the number of INITIAL
+    attempts that fail before the page succeeds (for the retry-backoff test).
+    `page_latency`, when set, makes each page request yield once so pages can
+    genuinely overlap (measured in `max_concurrent`).
     """
 
     def __init__(
@@ -184,20 +208,23 @@ class FakeLeetCodeClient:
         *,
         solved_pages: list[dict] | None = None,
         profile: dict | None = None,
-        recent: list[dict] | None = None,
+        submission_pages: list[dict] | None = None,
         calendar: dict | None = None,
         contest: dict | None = None,
         session_owner: str = "tester",
         signed_in: bool = True,
         fail_solved_from: int | None = None,
         fail_profile: bool = False,
-        fail_recent: bool = False,
+        fail_submissions_from: int | None = None,
         fail_calendar: bool = False,
         fail_contest: bool = False,
+        flaky_solved: dict[int, int] | None = None,
+        flaky_submissions: dict[int, int] | None = None,
+        page_latency: float | None = None,
     ) -> None:
         self.solved_pages = solved_pages or []
         self.profile = profile if profile is not None else profile_data()
-        self.recent = recent or []
+        self.submission_pages = submission_pages or []
         self.calendar = calendar if calendar is not None else calendar_data()
         self.contest = contest if contest is not None else contest_data()
         self.session_owner = session_owner
@@ -205,53 +232,139 @@ class FakeLeetCodeClient:
         self.profile_requests: list[str | None] = []
         self.fail_solved_from = fail_solved_from
         self.fail_profile = fail_profile
-        self.fail_recent = fail_recent
+        self.fail_submissions_from = fail_submissions_from
         self.fail_calendar = fail_calendar
         self.fail_contest = fail_contest
+        self.flaky_solved = dict(flaky_solved or {})
+        self.flaky_submissions = dict(flaky_submissions or {})
+        self._solved_fail_counts: dict[int, int] = {}
+        self._submission_fail_counts: dict[int, int] = {}
+        self.page_latency = page_latency
         self.solved_requests: list[int] = []
+        self.submission_requests: list[int] = []
+        self.solved_attempts: list[int] = []
+        self.submission_attempts: list[int] = []
+        self._solved_starts = self._page_starts(self.solved_pages, "questions")
+        self._submission_starts = self._page_starts(self.submission_pages, "submissions")
+        self._concurrent = 0
+        self.max_concurrent = 0
+
+    @staticmethod
+    def _page_starts(pages: list[dict], rows_key: str) -> list[int]:
+        starts: list[int] = []
+        acc = 0
+        for page in pages:
+            starts.append(acc)
+            acc += len(page.get(rows_key) or [])
+        return starts
+
+    def _page_at(
+        self, starts: list[int], offset: int, pages: list[dict], rows_key: str, end_page: dict
+    ) -> dict:
+        """The rows a request at `offset` would return (see the class docstring)."""
+        for page, start in zip(pages, starts):
+            rows = page.get(rows_key) or []
+            if start == offset:
+                # An exact page start is served verbatim -- including an EMPTY page that
+                # still reports hasNext (the server-anomaly case).
+                return page
+            if start < offset < start + len(rows):
+                # An unaligned (speculative) request inside a page gets its remaining rows.
+                sliced = dict(page)
+                sliced[rows_key] = rows[offset - start:]
+                return sliced
+        return end_page
+
+    def _solved_end_page(self) -> dict:
+        # Past the end: an empty page still carrying the last reported total, so the
+        # walk treats it as "no more problems" rather than as a total of zero.
+        total = self.solved_pages[-1]["totalNum"] if self.solved_pages else 0
+        return {"totalNum": total, "questions": []}
+
+    def _submission_end_page(self) -> dict:
+        # Past the end: an explicit end-of-history page (the shape INSIDE the
+        # "submissionList" key that execute() wraps around it).
+        return {"hasNext": False, "submissions": []}
+
+    def _should_fail(
+        self,
+        offset: int,
+        fail_from: int | None,
+        flaky: dict[int, int],
+        counts: dict[int, int],
+    ) -> bool:
+        if fail_from is not None and offset >= fail_from:
+            return True
+        if offset in flaky:
+            burned = counts.get(offset, 0)
+            counts[offset] = burned + 1
+            return burned < flaky[offset]
+        return False
 
     async def execute(self, query, variables=None, authenticated=False, referer=None):
-        if "userProgressQuestionList" in query:
-            page_index = len(self.solved_requests)
-            skip = 0
-            if isinstance(variables, dict) and isinstance(variables.get("filters"), dict):
-                skip = variables["filters"].get("skip", 0)
-            self.solved_requests.append(skip)
-            if self.fail_solved_from is not None and page_index >= self.fail_solved_from:
-                raise RequestError("simulated solved-page failure")
-            if page_index < len(self.solved_pages):
-                return {"userProgressQuestionList": self.solved_pages[page_index]}
-            # Past the end: an empty page still carrying the last reported total, so the
-            # walk treats it as "no more problems" rather than as a total of zero.
-            total = self.solved_pages[-1]["totalNum"] if self.solved_pages else 0
-            return {"userProgressQuestionList": {"totalNum": total, "questions": []}}
-        if "userStatus" in query:
-            return {
-                "userStatus": {
-                    "isSignedIn": self.signed_in,
-                    "username": self.session_owner,
+        self._concurrent += 1
+        self.max_concurrent = max(self.max_concurrent, self._concurrent)
+        try:
+            if self.page_latency is not None:
+                await asyncio.sleep(self.page_latency)
+            if "userProgressQuestionList" in query:
+                skip = 0
+                if isinstance(variables, dict) and isinstance(variables.get("filters"), dict):
+                    skip = variables["filters"].get("skip", 0)
+                self.solved_attempts.append(skip)
+                if self._should_fail(
+                    skip, self.fail_solved_from, self.flaky_solved, self._solved_fail_counts
+                ):
+                    raise RequestError("simulated solved-page failure")
+                self.solved_requests.append(skip)
+                return {
+                    "userProgressQuestionList": self._page_at(
+                        self._solved_starts, skip, self.solved_pages,
+                        "questions", self._solved_end_page(),
+                    )
                 }
-            }
-        if "userProfile" in query:
-            if self.fail_profile:
-                raise RequestError("simulated profile failure")
-            self.profile_requests.append(
-                variables.get("username") if isinstance(variables, dict) else None
-            )
-            return {"matchedUser": self.profile}
-        if "recentSubmissionList" in query:
-            if self.fail_recent:
-                raise RequestError("simulated recent-submissions failure")
-            return {"recentSubmissionList": self.recent}
-        if "userCalendar" in query:
-            if self.fail_calendar:
-                raise RequestError("simulated calendar failure")
-            return {"matchedUser": {"username": self.session_owner, "userCalendar": self.calendar}}
-        if "userContestRanking" in query:
-            if self.fail_contest:
-                raise RequestError("simulated contest failure")
-            return self.contest
-        raise AssertionError(f"unexpected query: {query[:60]!r}")
+            if "submissionList" in query:
+                offset = variables.get("offset", 0) if isinstance(variables, dict) else 0
+                self.submission_attempts.append(offset)
+                if self._should_fail(
+                    offset,
+                    self.fail_submissions_from,
+                    self.flaky_submissions,
+                    self._submission_fail_counts,
+                ):
+                    raise RequestError("simulated submissions-page failure")
+                self.submission_requests.append(offset)
+                return {
+                    "submissionList": self._page_at(
+                        self._submission_starts, offset, self.submission_pages,
+                        "submissions", self._submission_end_page(),
+                    )
+                }
+            if "userStatus" in query:
+                return {
+                    "userStatus": {
+                        "isSignedIn": self.signed_in,
+                        "username": self.session_owner,
+                    }
+                }
+            if "userProfile" in query:
+                if self.fail_profile:
+                    raise RequestError("simulated profile failure")
+                self.profile_requests.append(
+                    variables.get("username") if isinstance(variables, dict) else None
+                )
+                return {"matchedUser": self.profile}
+            if "userCalendar" in query:
+                if self.fail_calendar:
+                    raise RequestError("simulated calendar failure")
+                return {"matchedUser": {"username": self.session_owner, "userCalendar": self.calendar}}
+            if "userContestRanking" in query:
+                if self.fail_contest:
+                    raise RequestError("simulated contest failure")
+                return self.contest
+            raise AssertionError(f"unexpected query: {query[:60]!r}")
+        finally:
+            self._concurrent -= 1
 
     async def close(self) -> None:
         pass
@@ -342,7 +455,13 @@ def scraper_for(
     username: str | None = "tester",
     **kwargs,
 ) -> LeetCodeScraper:
+    # Default to the SEQUENTIAL behavior (one page in flight, no backoff sleep): the
+    # delta walks are sequential anyway, and it keeps the full-walk request lists in
+    # these tests deterministic. Tests of the parallel walk pass `concurrency` (and
+    # `page_latency`) explicitly; the backoff test passes `page_backoff`.
     kwargs.setdefault("page_delay", 0)
+    kwargs.setdefault("concurrency", 1)
+    kwargs.setdefault("page_backoff", 0)
     return LeetCodeScraper(
         client=client,
         settings=settings_for_leetcode(credentials=credentials, username=username),
@@ -568,6 +687,177 @@ async def test_walk_stops_on_an_empty_page_before_all_problems_are_fetched():
     assert any("empty page" in w for w in fetched.warnings)
 
 
+# ---- submission history walk ------------------------------------------------------
+def test_submission_marker_is_the_newest_stored_submission():
+    # Deliberately unsorted: max() must win, not the first row.
+    previous = stored_platform_data(
+        rows=[
+            stored_submission("1", 1_000),
+            stored_submission("2", 5_000),
+            stored_submission("3", 3_000),
+        ]
+    )
+    assert LeetCodeScraper._submission_marker(previous) == datetime.fromtimestamp(5_000, tz=UTC)
+
+
+def test_submission_marker_is_none_for_an_empty_history():
+    assert LeetCodeScraper._submission_marker(stored_platform_data()) is None
+
+
+async def test_submission_walk_pages_to_the_end_of_the_history():
+    # The server caps a page at 20 rows; the walk advances one page at a time and stops
+    # only when a page reports no hasNext.
+    pages = [
+        submission_page(
+            [
+                submission_item("3", "C", "c", ts=300),
+                submission_item("2", "B", "b", ts=200),
+            ],
+            has_next=True,
+        ),
+        submission_page([submission_item("1", "A", "a", ts=100)]),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages)
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_submissions()
+    await scraper.close()
+
+    assert client.submission_requests == [0, 2]  # advance by the rows actually returned
+    assert [s.id for s in fetched.submissions] == ["3", "2", "1"]
+    assert fetched.complete and fetched.warnings == []
+
+
+async def test_submission_walk_stops_at_the_marker():
+    # A row strictly older than the marker ends the walk; a row sharing the marker's
+    # instant is still fetched (deduped by id on merge).
+    marker = datetime.fromtimestamp(150, tz=UTC)
+    pages = [
+        submission_page(
+            [
+                submission_item("2", "B", "b", ts=300),
+                submission_item("1", "A", "a", ts=150),
+            ],
+            has_next=True,
+        ),
+        submission_page([submission_item("0", "Old", "old", ts=100)]),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages)
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_submissions(marker)
+    await scraper.close()
+
+    assert client.submission_requests == [0, 2]  # page 1, then the marker stops page 2
+    assert [s.id for s in fetched.submissions] == ["2", "1"]
+    assert fetched.complete
+
+
+async def test_submission_walk_takes_only_the_expected_new_rows():
+    # `want` caps the delta walk: the counters said one new submission, so stop after one.
+    marker = datetime.fromtimestamp(100, tz=UTC)
+    pages = [
+        submission_page(
+            [
+                submission_item("3", "C", "c", ts=300),
+                submission_item("2", "B", "b", ts=200),
+            ]
+        ),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages)
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_submissions(marker, want=1)
+    await scraper.close()
+
+    assert client.submission_requests == [0]
+    assert [s.id for s in fetched.submissions] == ["3"]
+    assert fetched.complete
+
+
+async def test_submission_walk_is_skipped_when_the_counters_agree():
+    marker = datetime.fromtimestamp(100, tz=UTC)
+    client = FakeLeetCodeClient()
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_submissions(marker, want=0)
+    await scraper.close()
+
+    assert client.submission_requests == []
+    assert fetched.submissions == [] and fetched.complete
+
+
+def test_is_ignored_submission_matches_only_the_system_verdicts():
+    assert is_ignored_submission("Timeout")
+    assert is_ignored_submission("Internal Error")
+    assert is_ignored_submission("  internal error ")  # whitespace/case insensitive
+    for kept in ("Accepted", "Wrong Answer", "Runtime Error", "Time Limit Exceeded", None, ""):
+        assert not is_ignored_submission(kept), kept
+
+
+async def test_submission_walk_drops_ignored_verdicts():
+    # Timeout / Internal Error are system-side verdicts LeetCode's totals exclude, so the
+    # walk must never return them -- while ordinary failures are kept.
+    pages = [
+        submission_page(
+            [
+                submission_item("5", "E", "e", ts=500, status="Timeout"),
+                submission_item("4", "D", "d", ts=400, status="Internal Error"),
+                submission_item("3", "C", "c", ts=300, status="Time Limit Exceeded"),
+                submission_item("2", "B", "b", ts=200, status="Runtime Error"),
+                submission_item("1", "A", "a", ts=100),
+            ]
+        ),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages)
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_submissions()
+    await scraper.close()
+
+    assert [s.id for s in fetched.submissions] == ["3", "2", "1"]
+    assert fetched.complete
+
+
+async def test_submission_walk_ignored_row_does_not_consume_the_delta_slot():
+    # `want=1` but the newest row is an ignored verdict: the walk must skip it and still
+    # return the one real new submission behind it, not stop empty-handed.
+    marker = datetime.fromtimestamp(100, tz=UTC)
+    pages = [
+        submission_page(
+            [
+                submission_item("3", "C", "c", ts=300, status="Internal Error"),
+                submission_item("2", "B", "b", ts=200),
+                submission_item("1", "A", "a", ts=100),
+            ]
+        ),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages)
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_submissions(marker, want=1)
+    await scraper.close()
+
+    assert [s.id for s in fetched.submissions] == ["2"]
+    assert fetched.complete
+
+
+async def test_submission_walk_later_page_failure_is_partial_on_a_full_run():
+    pages = [
+        submission_page([submission_item("2", "B", "b", ts=300)], has_next=True),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages, fail_submissions_from=1)
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_submissions()
+    await scraper.close()
+
+    assert client.submission_requests == [0]  # offset 1 never succeeded
+    assert client.submission_attempts == [0, 1, 1, 1, 1]  # the failure burned all 3 retries
+    assert [s.id for s in fetched.submissions] == ["2"]
+    assert not fetched.complete
+
+
 async def test_later_page_failure_is_partial_on_a_full_run():
     pages = [
         {
@@ -645,6 +935,236 @@ async def test_walk_raises_when_the_page_budget_is_exhausted_on_an_incremental_r
         raise AssertionError("page-budget exhaustion did not raise")
     finally:
         await scraper.close()
+
+
+# ---- parallel full walks ----------------------------------------------------------
+async def test_full_solved_walk_runs_pages_concurrently_up_to_the_cap():
+    # A fresh build fetches the whole solved history with several pages in flight, never
+    # more than the configured concurrency, and still collects every problem.
+    pages = [
+        {
+            "totalNum": 8,
+            "questions": [
+                lc_question("8", "H", "h", last=datetime(2026, 4, 1, tzinfo=UTC)),
+                lc_question("7", "G", "g", last=datetime(2026, 3, 1, tzinfo=UTC)),
+            ],
+        },
+        {
+            "totalNum": 8,
+            "questions": [
+                lc_question("6", "F", "f", last=datetime(2026, 2, 1, tzinfo=UTC)),
+                lc_question("5", "E", "e", last=datetime(2026, 1, 1, tzinfo=UTC)),
+            ],
+        },
+        {
+            "totalNum": 8,
+            "questions": [
+                lc_question("4", "D", "d", last=datetime(2025, 12, 1, tzinfo=UTC)),
+                lc_question("3", "C", "c", last=datetime(2025, 11, 1, tzinfo=UTC)),
+            ],
+        },
+        {
+            "totalNum": 8,
+            "questions": [
+                lc_question("2", "B", "b", last=datetime(2025, 10, 1, tzinfo=UTC)),
+                lc_question("1", "A", "a", last=datetime(2025, 9, 1, tzinfo=UTC)),
+            ],
+        },
+    ]
+    client = FakeLeetCodeClient(solved_pages=pages, page_latency=0)
+    scraper = scraper_for(client, concurrency=3)
+
+    fetched = await scraper.fetch_solved_problems("tester")
+    await scraper.close()
+
+    assert fetched.complete
+    # Speculation is capped at the page count implied by totalNum: one request per page.
+    assert client.solved_requests == [0, 2, 4, 6]
+    assert client.max_concurrent == 3  # three in flight, never four
+    assert [q.title_slug for q in fetched.questions] == ["h", "g", "f", "e", "d", "c", "b", "a"]
+
+
+async def test_full_submission_walk_runs_pages_concurrently_to_the_end_of_the_history():
+    # The submission history has no upfront total, so the walk pages until hasNext is
+    # False, speculating stride-aligned offsets past the last real page (which come back
+    # empty and are dropped).
+    pages = [
+        submission_page(
+            [submission_item("8", "H", "h", ts=800), submission_item("7", "G", "g", ts=700)],
+            has_next=True,
+        ),
+        submission_page(
+            [submission_item("6", "F", "f", ts=600), submission_item("5", "E", "e", ts=500)],
+            has_next=True,
+        ),
+        submission_page(
+            [submission_item("4", "D", "d", ts=400), submission_item("3", "C", "c", ts=300)],
+            has_next=True,
+        ),
+        submission_page([submission_item("2", "B", "b", ts=200), submission_item("1", "A", "a", ts=100)]),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages, page_latency=0)
+    scraper = scraper_for(client, concurrency=4)
+
+    fetched = await scraper.fetch_submissions()
+    await scraper.close()
+
+    assert fetched.complete
+    assert [s.id for s in fetched.submissions] == ["8", "7", "6", "5", "4", "3", "2", "1"]
+    # The solved walk caps speculation at the page count implied by totalNum; the
+    # submission history has no upfront total, so offset 8 was speculated past the end
+    # (it came back empty and was dropped).
+    assert client.submission_requests == [0, 2, 4, 6, 8]
+    assert client.max_concurrent == 4
+
+
+async def test_page_failures_retry_with_linear_backoff_then_succeed():
+    # A transient page failure is retried after 5 s, then 10 s, then 15 s; the 4th attempt
+    # succeeds and the walk completes normally.
+    pages = [
+        {
+            "totalNum": 4,
+            "questions": [
+                lc_question("4", "D", "d", last=datetime(2026, 1, 1, tzinfo=UTC)),
+                lc_question("3", "C", "c", last=datetime(2025, 12, 1, tzinfo=UTC)),
+            ],
+        },
+        {
+            "totalNum": 4,
+            "questions": [
+                lc_question("2", "B", "b", last=datetime(2025, 11, 1, tzinfo=UTC)),
+                lc_question("1", "A", "a", last=datetime(2025, 10, 1, tzinfo=UTC)),
+            ],
+        },
+    ]
+    client = FakeLeetCodeClient(solved_pages=pages, flaky_solved={2: 3})
+    scraper = scraper_for(client, concurrency=2, page_backoff=5)
+    sleeps: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    scraper._sleep = record_sleep
+
+    fetched = await scraper.fetch_solved_problems("tester")
+    await scraper.close()
+
+    assert fetched.complete
+    assert client.solved_requests == [0, 2]
+    assert client.solved_attempts == [0, 2, 2, 2, 2]  # three failures, then the success
+    assert sleeps == [5, 10, 15]
+
+
+async def test_full_walk_ignores_a_speculative_failure_past_the_end_of_the_history():
+    # Concurrency speculates past the end of the history before the last real page
+    # reveals where the end is. If such a page fails, the walk must not abort or mark
+    # the result incomplete: the history itself was fetched completely.
+    pages = [
+        submission_page(
+            [submission_item("4", "D", "d", ts=400), submission_item("3", "C", "c", ts=300)],
+            has_next=True,
+        ),
+        submission_page([submission_item("2", "B", "b", ts=200), submission_item("1", "A", "a", ts=100)]),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages, fail_submissions_from=8)
+    scraper = scraper_for(client, concurrency=4)
+
+    fetched = await scraper.fetch_submissions()
+    await scraper.close()
+
+    assert fetched.complete and not fetched.warnings
+    assert [s.id for s in fetched.submissions] == ["4", "3", "2", "1"]
+    assert client.submission_requests == [0, 2, 4, 6]  # the offset-8 speculation never succeeded
+    assert client.submission_attempts == [0, 2, 4, 6, 8, 8, 8, 8]  # it burned its retries harmlessly
+
+
+async def test_full_walk_drops_an_off_stride_speculative_failure_the_chain_never_needed():
+    # A page that returns more rows than the first page's stride makes the reveal
+    # chain JUMP over a speculated offset. Such an offset is never needed: even if
+    # every attempt at it fails, the history the chain walked is still complete.
+    pages = [
+        submission_page([submission_item("7", "G", "g", ts=700)], has_next=True),
+        submission_page(
+            [
+                submission_item("6", "F", "f", ts=600),
+                submission_item("5", "E", "e", ts=500),
+                submission_item("4", "D", "d", ts=400),
+                submission_item("3", "C", "c", ts=300),
+            ],
+            has_next=True,
+        ),
+        submission_page([submission_item("2", "B", "b", ts=200), submission_item("1", "A", "a", ts=100)]),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages, flaky_submissions={3: 4})
+    scraper = scraper_for(client, concurrency=5)
+
+    fetched = await scraper.fetch_submissions()
+    await scraper.close()
+
+    assert fetched.complete and not fetched.warnings
+    assert [s.id for s in fetched.submissions] == ["7", "6", "5", "4", "3", "2", "1"]
+    assert client.submission_requests == [0, 1, 2, 4, 5]  # offset 3 never succeeded -- and was never needed
+    # The failing offset burns all 4 attempts; its backoff sleeps (even 0 s) let the
+    # other pages' attempts interleave before its retries.
+    assert client.submission_attempts == [0, 1, 2, 3, 4, 5, 3, 3, 3]
+
+
+async def test_full_solved_walk_stops_when_the_server_repeats_itself():
+    # A page whose rows all repeat what was already collected can never advance the
+    # walk toward totalNum: stop rather than loop, and stay incomplete.
+    page = {
+        "totalNum": 4,
+        "questions": [
+            lc_question("2", "B", "b", last=datetime(2026, 1, 1, tzinfo=UTC)),
+            lc_question("1", "A", "a", last=datetime(2025, 12, 1, tzinfo=UTC)),
+        ],
+    }
+    client = FakeLeetCodeClient(solved_pages=[page, page])
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_solved_problems("tester")
+    await scraper.close()
+
+    assert client.solved_requests == [0, 2]
+    assert not fetched.complete
+    assert any("no new problems" in w for w in fetched.warnings)
+    assert [q.title_slug for q in fetched.questions] == ["b", "a", "b", "a"]
+
+
+async def test_submission_walk_stops_on_an_empty_page_that_promises_more():
+    # A server anomaly: an empty page that still reports hasNext. The delta walk must stop
+    # rather than loop forever, and report the history as incomplete.
+    marker = datetime.fromtimestamp(300, tz=UTC)
+    pages = [
+        submission_page(
+            [submission_item("2", "B", "b", ts=400), submission_item("1", "A", "a", ts=350)],
+            has_next=True,
+        ),
+        submission_page([], has_next=True),  # anomaly: empty but more promised
+        submission_page([submission_item("0", "Old", "old", ts=100)]),
+    ]
+    client = FakeLeetCodeClient(submission_pages=pages)
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_submissions(marker)
+    await scraper.close()
+
+    assert client.submission_requests == [0, 2]
+    assert [s.id for s in fetched.submissions] == ["2", "1"]
+    assert not fetched.complete
+    assert any("empty submission page" in w for w in fetched.warnings)
+
+
+async def test_zero_want_returns_without_a_walk_even_without_a_marker():
+    # The profile total and the stored count already agree: nothing to fetch, marker or not.
+    client = FakeLeetCodeClient()
+    scraper = scraper_for(client)
+
+    fetched = await scraper.fetch_submissions(want=0)
+    await scraper.close()
+
+    assert client.submission_requests == []
+    assert fetched.submissions == [] and fetched.complete
 
 
 # ---- merge -----------------------------------------------------------------------
@@ -1012,6 +1532,218 @@ def test_merge_platform_data_keeps_previous_activity_when_the_fresh_calendar_was
     assert merged.metadata.is_complete
 
 
+# ---- first/last from the accepted submissions -------------------------------------
+def accepted_sub(
+    sub_id: str,
+    slug: str,
+    *,
+    ts: int,
+    status: str = "Accepted",
+    problem_id: str | None = None,
+) -> Submission:
+    """A normalized submission tied to a problem slug (so the join key matches a solved one)."""
+    return Submission(
+        submission_id=sub_id,
+        problem_id=problem_id,
+        problem_title=slug,
+        problem_url=f"https://leetcode.com/problems/{slug}/",
+        submitted_at=datetime.fromtimestamp(ts, tz=UTC),
+        status=status,
+        language="Python",
+    )
+
+
+def test_enrichment_takes_first_and_last_from_the_accepted_submissions():
+    # Two successful solves (200, 500) with an unsuccessful attempt (700) between them:
+    # first = 200, last = 500 -- the failed attempt moves neither.
+    solved = [
+        solved_problem("1", "Alpha", "alpha", first=None,
+                       last=datetime.fromtimestamp(700, tz=UTC))
+    ]
+    subs = [
+        accepted_sub("a2", "alpha", ts=500),
+        accepted_sub("a1", "alpha", ts=200),
+        accepted_sub("a3", "alpha", ts=700, status="Wrong Answer"),
+    ]
+    out = enrich_solved_problems_with_submissions(solved, subs)
+
+    assert out[0].first_submitted_at == datetime.fromtimestamp(200, tz=UTC)
+    assert out[0].last_submitted_at == datetime.fromtimestamp(500, tz=UTC)
+
+
+def test_enrichment_ignores_a_later_unsuccessful_attempt():
+    # The solved list's lastSubmittedAt tracks a failed re-attempt; last must stay at the
+    # most recent SUCCESSFUL solve instead.
+    solved = [
+        solved_problem("1", "Alpha", "alpha", first=None,
+                       last=datetime.fromtimestamp(900, tz=UTC))
+    ]
+    subs = [
+        accepted_sub("a1", "alpha", ts=500),
+        accepted_sub("a2", "alpha", ts=900, status="Time Limit Exceeded"),
+    ]
+    out = enrich_solved_problems_with_submissions(solved, subs)
+
+    assert out[0].first_submitted_at == datetime.fromtimestamp(500, tz=UTC)
+    assert out[0].last_submitted_at == datetime.fromtimestamp(500, tz=UTC)
+
+
+def test_enrichment_leaves_a_problem_without_accepted_rows_untouched():
+    solve_time = datetime.fromtimestamp(500, tz=UTC)
+    solved = [solved_problem("1", "Alpha", "alpha", first=solve_time, last=solve_time)]
+    subs = [accepted_sub("a1", "other", ts=900, status="Runtime Error")]
+    out = enrich_solved_problems_with_submissions(solved, subs)
+
+    assert out[0].first_submitted_at == solve_time
+    assert out[0].last_submitted_at == solve_time
+
+
+def test_enrichment_never_moves_first_later():
+    # A partial history can only reveal a first solve LATER than the true one, so an
+    # already-known (earlier) first is preserved.
+    stored_first = datetime.fromtimestamp(100, tz=UTC)
+    solved = [
+        solved_problem("1", "Alpha", "alpha", first=stored_first,
+                       last=datetime.fromtimestamp(400, tz=UTC))
+    ]
+    subs = [accepted_sub("a1", "alpha", ts=500)]
+    out = enrich_solved_problems_with_submissions(solved, subs)
+
+    assert out[0].first_submitted_at == stored_first
+    assert out[0].last_submitted_at == datetime.fromtimestamp(500, tz=UTC)
+
+
+async def test_fetch_all_first_run_fills_first_and_last_from_accepted_history():
+    # The solved walk reports Beta touched at the failed attempt's time; first/last must come
+    # from the ACCEPTED rows only.
+    accepted = datetime.fromtimestamp(1_700_000_000, tz=UTC)
+    failed = datetime.fromtimestamp(1_700_000_500, tz=UTC)
+    pages = [{"totalNum": 1, "questions": [lc_question("2", "Beta", "beta", last=failed)]}]
+    client = FakeLeetCodeClient(
+        solved_pages=pages,
+        profile=profile_data(total_solved=1, total_subs=2),
+        submission_pages=[
+            submission_page(
+                [
+                    submission_item("2", "Beta", "beta", ts=1_700_000_500, status="Wrong Answer"),
+                    submission_item("1", "Beta", "beta", ts=1_700_000_000),
+                ]
+            )
+        ],
+    )
+    scraper = scraper_for(client, FakeStore())
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    beta = data.solved_problems[0]
+    assert beta.first_submitted_at == accepted
+    assert beta.last_submitted_at == accepted  # not the later failed attempt
+
+
+async def test_fetch_all_incremental_resolve_moves_only_last():
+    # Alpha was solved at t=1_600_000_000 and is solved AGAIN at t=1_700_000_000, with a
+    # failed attempt at t=1_700_000_500 in between. Only last moves; first is fixed.
+    first = datetime.fromtimestamp(1_600_000_000, tz=UTC)
+    again = datetime.fromtimestamp(1_700_000_000, tz=UTC)
+    failed = datetime.fromtimestamp(1_700_000_500, tz=UTC)
+    previous = stored_platform_data(
+        solved=[solved_problem("1", "Alpha", "alpha", first=first, last=first)],
+        rows=[accepted_sub("100", "alpha", ts=1_600_000_000, problem_id="1")],
+        statistics=PlatformStatistics(total_solved=1, total_submissions=1),
+        fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    client = FakeLeetCodeClient(
+        solved_pages=[
+            {"totalNum": 1, "questions": [lc_question("1", "Alpha", "alpha", last=failed)]}
+        ],
+        profile=profile_data(total_solved=1, total_subs=3, accepted=2),
+        submission_pages=[
+            submission_page(
+                [
+                    submission_item("102", "Alpha", "alpha", ts=1_700_000_500, status="Wrong Answer"),
+                    submission_item("101", "Alpha", "alpha", ts=1_700_000_000),
+                ]
+            )
+        ],
+    )
+    scraper = scraper_for(client, FakeStore(previous))
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    alpha = next(p for p in data.solved_problems if p.problem_id == "1")
+    assert alpha.first_submitted_at == first  # fixed forever
+    assert alpha.last_submitted_at == again  # moved to the new successful solve, not the failure
+
+
+async def test_fetch_all_incremental_failed_reattempt_leaves_both_times():
+    # A re-attempt that FCs: lastSubmittedAt moves but no new accepted row exists, so both
+    # times stay put.
+    solved_at = datetime.fromtimestamp(1_600_000_000, tz=UTC)
+    previous = stored_platform_data(
+        solved=[solved_problem("1", "Alpha", "alpha", first=solved_at, last=solved_at)],
+        rows=[accepted_sub("100", "alpha", ts=1_600_000_000, problem_id="1")],
+        statistics=PlatformStatistics(total_solved=1, total_submissions=1),
+        fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    client = FakeLeetCodeClient(
+        solved_pages=[
+            {
+                "totalNum": 1,
+                "questions": [
+                    lc_question("1", "Alpha", "alpha",
+                                last=datetime.fromtimestamp(1_700_000_500, tz=UTC))
+                ],
+            }
+        ],
+        profile=profile_data(total_solved=1, total_subs=2, accepted=1),
+        submission_pages=[
+            submission_page(
+                [submission_item("101", "Alpha", "alpha", ts=1_700_000_500, status="Wrong Answer")]
+            )
+        ],
+    )
+    scraper = scraper_for(client, FakeStore(previous))
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    alpha = next(p for p in data.solved_problems if p.problem_id == "1")
+    assert alpha.first_submitted_at == solved_at
+    assert alpha.last_submitted_at == solved_at  # the failed re-attempt changed nothing
+
+
+async def test_fetch_all_incremental_heals_a_missing_first_from_the_stored_history():
+    # A legacy snapshot stored no first_submitted_at. With no new submissions (want <= 0) the
+    # merge still derives first/last from the stored full history.
+    solved_at_1 = datetime.fromtimestamp(1_500_000_000, tz=UTC)
+    solved_at_2 = datetime.fromtimestamp(1_600_000_000, tz=UTC)
+    previous = stored_platform_data(
+        solved=[solved_problem("1", "Alpha", "alpha", first=None, last=solved_at_2)],
+        rows=[
+            accepted_sub("100", "alpha", ts=1_500_000_000, problem_id="1"),
+            accepted_sub("101", "alpha", ts=1_600_000_000, problem_id="1"),
+        ],
+        statistics=PlatformStatistics(total_solved=1, total_submissions=2),
+        fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    client = FakeLeetCodeClient(
+        solved_pages=[],  # nothing newer than the marker
+        profile=profile_data(total_solved=1, total_subs=2, accepted=2),
+        submission_pages=[],  # want <= 0: no new submissions to walk
+    )
+    scraper = scraper_for(client, FakeStore(previous))
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    assert client.submission_requests == []
+    alpha = next(p for p in data.solved_problems if p.problem_id == "1")
+    assert alpha.first_submitted_at == solved_at_1  # healed from the stored history
+    assert alpha.last_submitted_at == solved_at_2
+
+
 # ---- fetch_all orchestration ------------------------------------------------------
 async def test_fetch_all_first_run_stores_the_full_history():
     pages = [
@@ -1049,7 +1781,7 @@ async def test_fetch_all_incremental_walks_one_page_and_merges():
                            last=datetime(2024, 6, 1, tzinfo=UTC), difficulty=Difficulty.HARD),
         ],
         rows=[stored_submission("500", 1_000_000, title="Alpha")],
-        statistics=PlatformStatistics(total_solved=2, total_submissions=100),
+        statistics=PlatformStatistics(total_solved=2, total_submissions=1),
         fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
     # One page: two newer-than-the-marker problems, then a below-marker one that stops the walk.
@@ -1065,8 +1797,10 @@ async def test_fetch_all_incremental_walks_one_page_and_merges():
     ]
     client = FakeLeetCodeClient(
         solved_pages=pages,
-        profile=profile_data(total_solved=3, total_subs=110, accepted=60),
-        recent=[recent_item("9001", "Beta", "beta", ts=1_700_000_000)],
+        profile=profile_data(total_solved=3, total_subs=2, accepted=60),
+        submission_pages=[
+            submission_page([submission_item("9001", "Beta", "beta", ts=1_700_000_000)]),
+        ],
     )
     store = FakeStore(previous)
     scraper = scraper_for(client, store)
@@ -1081,15 +1815,184 @@ async def test_fetch_all_incremental_walks_one_page_and_merges():
     alpha = next(p for p in data.solved_problems if p.problem_id == "1")
     assert alpha.first_submitted_at == datetime(2025, 1, 1, tzinfo=UTC)  # preserved
     assert alpha.last_submitted_at == datetime(2025, 12, 20, tzinfo=UTC)  # advanced
-    # The recent feed is unioned, newest first.
+    # The one submission the counters imply is walked from the top and unioned, newest first.
+    assert client.submission_requests == [0]
     assert [s.submission_id for s in data.recent_submissions] == ["9001", "500"]
     assert data.statistics.total_solved == len(data.solved_problems) == 3
     assert data.metadata.solved_problems_status is CollectionStatus.COMPLETE
     assert data.metadata.is_complete
-    assert data.statistics.total_submissions == 110  # profile total survives the merge
+    assert data.statistics.total_submissions == 2  # profile total survives the merge
     assert any(
         "incremental fetch:" in w and "since 2026-01-01" in w for w in data.metadata.warnings
     )
+
+
+async def test_fetch_all_first_run_stores_the_full_submission_history():
+    # No stored snapshot: the submission walk pages to the end and stores every row,
+    # newest first, with the problem number taken from frontendId.
+    pages = [
+        submission_page(
+            [
+                submission_item("3", "C", "c", ts=300, frontend_id=3),
+                submission_item("2", "B", "b", ts=250, status="Wrong Answer", frontend_id=2),
+            ],
+            has_next=True,
+        ),
+        submission_page([submission_item("1", "A", "a", ts=100, frontend_id=1)]),
+    ]
+    client = FakeLeetCodeClient(
+        submission_pages=pages, profile=profile_data(total_solved=0, total_subs=3)
+    )
+    scraper = scraper_for(client, FakeStore())
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    assert client.submission_requests == [0, 2]
+    assert [s.submission_id for s in data.recent_submissions] == ["3", "2", "1"]
+    assert [s.problem_id for s in data.recent_submissions] == ["3", "2", "1"]  # from frontendId
+    assert data.recent_submissions[1].status == "Wrong Answer"  # failed attempts kept
+    assert data.metadata.is_complete
+
+
+async def test_fetch_all_first_run_skips_system_verdicts():
+    # A fresh build stores every row EXCEPT the system-side verdicts (Timeout / Internal
+    # Error), so len(recent_submissions) equals the profile's Total Submissions.
+    pages = [
+        submission_page(
+            [
+                submission_item("4", "D", "d", ts=400, status="Internal Error", frontend_id=4),
+                submission_item("3", "C", "c", ts=300, status="Timeout", frontend_id=3),
+                submission_item("2", "B", "b", ts=200, status="Wrong Answer", frontend_id=2),
+                submission_item("1", "A", "a", ts=100, frontend_id=1),
+            ]
+        ),
+    ]
+    client = FakeLeetCodeClient(
+        submission_pages=pages, profile=profile_data(total_solved=0, total_subs=2)
+    )
+    scraper = scraper_for(client, FakeStore())
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    assert [s.submission_id for s in data.recent_submissions] == ["2", "1"]
+    assert data.statistics.total_submissions == 2  # matches, so no heal loop
+    assert data.metadata.is_complete
+
+
+async def test_fetch_all_incremental_skips_system_verdicts():
+    # A new Internal Error (which the profile does NOT count) is skipped, and a real
+    # submission behind it is still merged; the delta stays one page and one row.
+    previous = stored_platform_data(
+        solved=[solved_problem("1", "Alpha", "alpha",
+                               first=datetime(2025, 1, 1, tzinfo=UTC), last=ALPHA_MARKER)],
+        rows=[stored_submission("100", 100, title="Alpha")],
+        statistics=PlatformStatistics(total_solved=1, total_submissions=1),
+        fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    client = FakeLeetCodeClient(
+        solved_pages=[
+            {"totalNum": 1, "questions": [lc_question("1", "Alpha", "alpha", last=ALPHA_MARKER)]},
+        ],
+        profile=profile_data(total_solved=1, total_subs=2),
+        submission_pages=[
+            submission_page(
+                [
+                    submission_item("102", "Beta", "beta", ts=1_700_000_300,
+                                    status="Internal Error"),
+                    submission_item("101", "Beta", "beta", ts=1_700_000_200),
+                    submission_item("100", "Alpha", "alpha", ts=100),
+                ]
+            ),
+        ],
+    )
+    scraper = scraper_for(client, FakeStore(previous))
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    assert client.submission_requests == [0]  # one delta page
+    assert [s.submission_id for s in data.recent_submissions] == ["101", "100"]
+    assert data.statistics.total_submissions == 2
+    assert data.metadata.is_complete
+
+
+async def test_fetch_all_incremental_takes_the_new_submissions_by_count():
+    # The profile's total-submission count grew by 2; the delta walk takes the two newest
+    # rows from the first page and stops.
+    previous = stored_platform_data(
+        solved=[solved_problem("1", "Alpha", "alpha",
+                               first=datetime(2025, 1, 1, tzinfo=UTC), last=ALPHA_MARKER)],
+        rows=[stored_submission("100", 100, title="Alpha"), stored_submission("90", 90, title="Alpha")],
+        statistics=PlatformStatistics(total_solved=1, total_submissions=2),
+        fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    client = FakeLeetCodeClient(
+        solved_pages=[
+            {"totalNum": 1, "questions": [lc_question("1", "Alpha", "alpha", last=ALPHA_MARKER)]},
+        ],
+        profile=profile_data(total_solved=1, total_subs=4),
+        submission_pages=[
+            submission_page(
+                [
+                    submission_item("102", "Beta", "beta", ts=1_700_000_300),
+                    submission_item("101", "Beta", "beta", ts=1_700_000_200),
+                    submission_item("100", "Alpha", "alpha", ts=100),
+                ]
+            ),
+        ],
+    )
+    scraper = scraper_for(client, FakeStore(previous))
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    assert client.submission_requests == [0]  # one page covers the delta
+    assert [s.submission_id for s in data.recent_submissions] == ["102", "101", "100", "90"]
+    assert data.statistics.total_submissions == 4  # profile total survives the merge
+    assert data.metadata.is_complete
+
+
+async def test_fetch_all_heals_a_truncated_submission_history_in_run():
+    # An old-format stored snapshot holds far fewer submission rows than the profile reports.
+    # The delta walk only sees rows newer than the marker, so fetch_all must re-walk the whole
+    # submission history in the SAME refresh and store the complete list.
+    previous = stored_platform_data(
+        solved=[solved_problem("1", "Alpha", "alpha",
+                               first=datetime(2025, 1, 1, tzinfo=UTC), last=ALPHA_MARKER)],
+        rows=[stored_submission("5", 500, title="Alpha")],
+        statistics=PlatformStatistics(total_solved=1, total_submissions=1),
+        fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    solved_page = {"totalNum": 1, "questions": [lc_question("1", "Alpha", "alpha", last=ALPHA_MARKER)]}
+    client = FakeLeetCodeClient(
+        solved_pages=[solved_page],
+        profile=profile_data(total_solved=1, total_subs=6),
+        # ONE server history: the delta walk stops at the marker (ts 500), the heal
+        # re-walks the same offsets in full.
+        submission_pages=[
+            submission_page(
+                [
+                    submission_item("6", "F", "f", ts=1_700_000_000),
+                    submission_item("5", "Alpha", "alpha", ts=500),
+                    submission_item("4", "E", "e", ts=400),
+                    submission_item("3", "D", "d", ts=300),
+                    submission_item("2", "C", "c", ts=200),
+                    submission_item("1", "B", "b", ts=100),
+                ]
+            ),
+        ],
+    )
+    scraper = scraper_for(client, FakeStore(previous))
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    assert client.submission_requests == [0, 0]  # delta, then the full re-walk from offset 0
+    assert [s.submission_id for s in data.recent_submissions] == ["6", "5", "4", "3", "2", "1"]
+    assert data.statistics.total_submissions == 6
+    assert data.metadata.is_complete
 
 
 async def test_fetch_all_heals_a_truncated_complete_snapshot_in_run():
@@ -1105,11 +2008,11 @@ async def test_fetch_all_heals_a_truncated_complete_snapshot_in_run():
         status=CollectionStatus.COMPLETE,
         fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
-    # Walk 1 (delta, from the marker): collects Gamma and the Alpha carrying the marker, then
-    # stops at Beta (strictly older than the marker) -> merged list is short, triggering the heal.
-    # Walk 2 re-walks from skip 0 (marker None) and returns the whole history. The fake client
-    # serves pages in request order.
-    delta_then_full = {
+    # The page list is ONE server history; the delta walk collects Gamma and the Alpha
+    # carrying the marker, then stops at Beta (strictly older than the marker) -> the
+    # merged list is short, triggering the heal. The heal re-walks the same offsets in
+    # full and returns the whole history.
+    history = {
         "totalNum": 3,
         "questions": [
             lc_question("3", "Gamma", "gamma", last=datetime(2026, 3, 1, tzinfo=UTC)),
@@ -1118,7 +2021,7 @@ async def test_fetch_all_heals_a_truncated_complete_snapshot_in_run():
         ],
     }
     client = FakeLeetCodeClient(
-        solved_pages=[delta_then_full, delta_then_full],
+        solved_pages=[history],
         profile=profile_data(total_solved=3),
     )
     store = FakeStore(previous)
@@ -1160,7 +2063,7 @@ async def test_fetch_all_settles_when_the_heal_walk_still_falls_short():
         ],
     }
     client = FakeLeetCodeClient(
-        solved_pages=[page, page], profile=profile_data(total_solved=5)
+        solved_pages=[page], profile=profile_data(total_solved=5)
     )
     scraper = scraper_for(client, FakeStore(previous))
 
@@ -1202,24 +2105,33 @@ async def test_fetch_all_warns_when_a_complete_full_walk_is_short_of_the_profile
 
 async def test_fetch_all_raises_if_the_in_run_heal_walk_fails():
     # Walk 1 (delta) leaves a gap, so fetch_all starts the full heal walk; if that walk fails the
-    # refresh must abort (fail_fast), never returning a gapped snapshot.
+    # refresh must abort (fail_fast), never returning a gapped snapshot. The history spans two
+    # pages, so the heal walk must fetch the second page (offset 3) to complete.
     previous = stored_platform_data(
         solved=[solved_problem("1", "Alpha", "alpha",
                                first=datetime(2025, 1, 1, tzinfo=UTC), last=ALPHA_MARKER)],
-        statistics=PlatformStatistics(total_solved=3),
+        statistics=PlatformStatistics(total_solved=4),
         status=CollectionStatus.COMPLETE,
         fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
-    page = {
-        "totalNum": 3,
-        "questions": [
-            lc_question("3", "Gamma", "gamma", last=datetime(2026, 3, 1, tzinfo=UTC)),
-            lc_question("1", "Alpha", "alpha", last=ALPHA_MARKER),
-            lc_question("2", "Beta", "beta", last=datetime(2025, 6, 1, tzinfo=UTC)),
-        ],
-    }
+    pages = [
+        {
+            "totalNum": 4,
+            "questions": [
+                lc_question("3", "Gamma", "gamma", last=datetime(2026, 3, 1, tzinfo=UTC)),
+                lc_question("1", "Alpha", "alpha", last=ALPHA_MARKER),
+                lc_question("2", "Beta", "beta", last=datetime(2025, 6, 1, tzinfo=UTC)),
+            ],
+        },
+        {
+            "totalNum": 4,
+            "questions": [
+                lc_question("4", "Delta", "delta", last=datetime(2025, 3, 1, tzinfo=UTC)),
+            ],
+        },
+    ]
     client = FakeLeetCodeClient(
-        solved_pages=[page], profile=profile_data(total_solved=3), fail_solved_from=1
+        solved_pages=pages, profile=profile_data(total_solved=4), fail_solved_from=3
     )
     scraper = scraper_for(client, FakeStore(previous))
 
@@ -1231,6 +2143,45 @@ async def test_fetch_all_raises_if_the_in_run_heal_walk_fails():
     else:
         raise AssertionError("a failed in-run heal walk did not raise")
     assert client.solved_requests == [0, 0]  # delta walk, then the failed heal attempt
+
+
+async def test_fetch_all_does_not_re_walk_submissions_it_already_walked_in_full():
+    # A stored snapshot with ZERO submissions has no submission marker, so the first walk is
+    # already the full walk; a second one could not find more rows. Even when the profile
+    # reports more submissions than the walk returned (the same kind of discrepancy the
+    # solved list can have), the heal must not re-walk the submission history.
+    previous = stored_platform_data(
+        solved=[solved_problem("1", "Alpha", "alpha",
+                               first=datetime(2025, 1, 1, tzinfo=UTC),
+                               last=datetime(2025, 12, 1, tzinfo=UTC))],
+        rows=[],
+        statistics=PlatformStatistics(total_solved=1, total_submissions=0),
+        fetched_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    client = FakeLeetCodeClient(
+        solved_pages=[
+            {
+                "totalNum": 1,
+                "questions": [
+                    lc_question("1", "Alpha", "alpha", last=datetime(2025, 12, 1, tzinfo=UTC))
+                ],
+            }
+        ],
+        profile=profile_data(total_solved=1, total_subs=5),
+        submission_pages=[
+            submission_page(
+                [submission_item("2", "B", "b", ts=700), submission_item("1", "Alpha", "alpha", ts=600)]
+            )
+        ],
+    )
+    scraper = scraper_for(client, FakeStore(previous))
+
+    async with scraper:
+        data = await scraper.fetch_all()
+
+    assert client.submission_requests == [0]  # walked once, in full -- no heal re-walk
+    assert [s.submission_id for s in data.recent_submissions] == ["2", "1"]
+    assert data.statistics.total_submissions == 5  # the profile total stays authoritative
 
 
 async def test_fetch_all_uses_the_canonical_handle_to_plan():
@@ -1488,8 +2439,8 @@ async def test_fetch_all_corrupted_snapshot_degrades_to_a_full_crawl():
     assert {p.problem_id for p in data.solved_problems} == {"2"}  # full crawl, no merge
 
 
-async def test_fetch_all_incremental_recent_failure_raises():
-    client = FakeLeetCodeClient(fail_recent=True)
+async def test_fetch_all_incremental_submission_failure_raises():
+    client = FakeLeetCodeClient(fail_submissions_from=0)
     scraper = scraper_for(client, FakeStore(healthy_previous()))
 
     try:
@@ -1498,7 +2449,7 @@ async def test_fetch_all_incremental_recent_failure_raises():
     except RequestError:
         pass
     else:
-        raise AssertionError("incremental recent-submissions failure did not raise")
+        raise AssertionError("incremental submission-history failure did not raise")
 
 
 async def test_fetch_all_incremental_calendar_failure_raises():

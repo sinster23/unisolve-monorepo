@@ -31,6 +31,7 @@ class Settings(BaseSettings):
         "pbkdf2_sha256$260000$Lr0ac7biEMTuY3U0E2tbij$"
         "uMOVgNwbRO0wW++bubifGi7+gelfkT4eMyeyzDeIZfQ="
     )
+    leetcode_concurrency: int = 4  # max in-flight page requests during a full build/rebuild
     cses_username: str | None = None
     cses_password: SecretStr | None = None
     codeforces_username: str | None = None

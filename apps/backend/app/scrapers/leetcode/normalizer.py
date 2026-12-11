@@ -1,5 +1,6 @@
 """Converts LeetCode-specific models into the common models. No I/O."""
 
+from collections import defaultdict
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
@@ -92,13 +93,90 @@ def normalize_solved_problem(question: SolvedQuestion) -> SolvedProblem:
         title=question.title,
         problem_url=build_problem_url(question.title_slug),
         difficulty=normalize_difficulty(question.difficulty),
+        # lastSubmittedAt tracks EVERY submission (a failed re-attempt moves it), so it is a
+        # fallback only: enrich_solved_problems_with_submissions replaces both times with the
+        # ACCEPTED submission times once the submission history is available.
         last_submitted_at=question.last_submitted_at,
         topics=topics,
     )
 
 
+def _identity_key(problem_url: str | None, problem_id: str | None, title: str | None) -> str:
+    """The shared join key for a problem: URL slug first, then the id, then the title.
+
+    normalize_solved_problems keys each question by ``title_slug or frontend_id or
+    title`` (slug first). A normalized SolvedProblem keeps the slug inside
+    ``problem_url`` and the frontend id in ``problem_id``, and a Submission carries
+    the same three fields, so both sides call this with their own fields and agree
+    on one key. The schemes only differ when one field is absent (e.g. a null
+    frontendId on one side) — checking the slug first keeps a stored problem and a
+    fresh copy on the same key in that case instead of duplicating it.
+    """
+    if problem_url:
+        slug = str(problem_url).rstrip("/").split("/")[-1]
+        if slug:
+            return slug
+    if problem_id:
+        return problem_id
+    return title or ""
+
+
+def _submission_key(submission: Submission) -> str:
+    """Join key mirroring ``_solved_key`` so a submission and its solved problem agree."""
+    return _identity_key(submission.problem_url, submission.problem_id, submission.problem_title)
+
+
+def enrich_solved_problems_with_submissions(
+    solved: Iterable[SolvedProblem], submissions: Iterable[Submission]
+) -> list[SolvedProblem]:
+    """Set "first_submitted_at" and "last_submitted_at" from the successful solves.
+
+    first_submitted_at = the earliest ACCEPTED submission for the problem;
+    last_submitted_at  = the latest ACCEPTED submission for the problem.
+
+    Unsuccessful submissions (Wrong Answer, TLE, ...) are ignored, so re-attempting an
+    already-solved problem without solving it again moves neither time. A problem with no
+    ACCEPTED row in `submissions` (e.g. an incomplete history, or a problem solved before
+    the fetched window) keeps its existing times.
+
+    first_submitted_at never moves later (min of the existing value and the derived one),
+    because a partial history can only reveal a first solve LATER than the true one.
+    last_submitted_at is taken from the ACCEPTED rows alone, which corrects any value the
+    solved list reported for a failed re-attempt (its lastSubmittedAt tracks EVERY
+    submission, not just the accepted ones).
+    """
+    accepted_times: dict[str, list[datetime]] = defaultdict(list)
+    for submission in submissions:
+        if submission.submitted_at is None:
+            continue
+        if (submission.status or "").strip().lower() != "accepted":
+            continue  # a failed attempt changes neither time
+        accepted_times[_submission_key(submission)].append(submission.submitted_at)
+
+    enriched: list[SolvedProblem] = []
+    for problem in solved:
+        times = accepted_times.get(_solved_key(problem))
+        if not times:
+            enriched.append(problem)
+            continue
+        first = min(times)
+        if problem.first_submitted_at is not None:
+            first = min(first, problem.first_submitted_at)
+        enriched.append(
+            problem.model_copy(
+                update={"first_submitted_at": first, "last_submitted_at": max(times)}
+            )
+        )
+    return enriched
+
+
 def normalize_solved_problems(questions: Iterable[SolvedQuestion]) -> list[SolvedProblem]:
-    """Each problem appears once; if repeated, the latest submission time wins."""
+    """Each problem appears once; if repeated, the latest submission time wins.
+
+    The times here come from the solved list's lastSubmittedAt, which tracks EVERY
+    submission. Call enrich_solved_problems_with_submissions afterwards to replace them
+    with the ACCEPTED submission times (the successful solves).
+    """
     unique: dict[str, SolvedQuestion] = {}
     for question in questions:
         key = question.title_slug or question.frontend_id or question.title
@@ -113,13 +191,25 @@ def normalize_solved_problems(questions: Iterable[SolvedQuestion]) -> list[Solve
 
 
 # ---- C. submissions ------------------------------------------------------------
+# Verdicts that are system-side failures rather than the user's own attempt. LeetCode's
+# profile "Total Submissions" (and its submission calendar) do NOT count these, so they are
+# kept out of the stored history too: that makes len(recent_submissions) match the reported
+# total and keeps the incremental delta (total - stored) exact. Case-insensitive.
+IGNORED_SUBMISSION_STATUSES = frozenset({"timeout", "internal error"})
+
+
+def is_ignored_submission(status: str | None) -> bool:
+    """True for a verdict that must never be stored (Timeout / Internal Error)."""
+    return (status or "").strip().casefold() in IGNORED_SUBMISSION_STATUSES
+
+
 def normalize_submission(item: RecentSubmission, default_status: str = "Unknown") -> Submission:
-    # The recent-submission queries return no problem number, and a title slug is
-    # not the same kind of identifier as a solved problem's number, so problem_id
-    # stays None. Link submissions to solved problems through problem_url.
+    # The authenticated submission history carries frontendId (the problem number);
+    # the public recent feed does not, so problem_id stays None there and the row is
+    # linked through problem_url instead.
     return Submission(
         submission_id=item.id,
-        problem_id=None,
+        problem_id=item.frontend_id,
         problem_title=item.title,
         problem_url=build_problem_url(item.title_slug),
         submitted_at=unix_to_datetime(item.timestamp),
@@ -227,22 +317,10 @@ _EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _solved_key(problem: SolvedProblem) -> str:
-    """Join key mirroring normalize_solved_problems' dedup key.
-
-    normalize_solved_problems keys each question by ``title_slug or frontend_id or
-    title`` (slug first). A normalized SolvedProblem keeps the slug inside
-    ``problem_url`` and the frontend id in ``problem_id``, so this checks the URL slug
-    first, then the id, then the title. The two schemes only differ when one field is
-    absent (e.g. a null frontendId on one side) — checking the slug first keeps a stored
-    problem and a fresh copy on the same key in that case instead of duplicating it.
-    """
-    if problem.problem_url:
-        slug = str(problem.problem_url).rstrip("/").split("/")[-1]
-        if slug:
-            return slug
-    if problem.problem_id:
-        return problem.problem_id
-    return problem.title
+    """Join key mirroring ``_submission_key`` so the merge side agrees with enrichment."""
+    return _identity_key(
+        problem.problem_url, problem.problem_id, problem.title
+    )
 
 
 def merge_solved_problems(
@@ -303,8 +381,8 @@ def merge_submissions(
 ) -> tuple[list[Submission], int]:
     """Union by submission_id, newest first. Returns (merged, added count).
 
-    LeetCode's recentSubmissionList(limit=20) is unpaginated, so colliding IDs
-    can occur on every run. We dedupe by keeping the freshest row.
+    The incremental walk re-fetches the newest rows (including the marker instant),
+    so colliding IDs can occur on every run. We dedupe by keeping the freshest row.
     """
     merged = {s.submission_id: s for s in previous}
     added = len({s.submission_id for s in fresh} - set(merged))
@@ -329,6 +407,9 @@ def merge_platform_data(
     )
     merged_solved, merge_warnings = merge_solved_problems(
         previous.solved_problems, fresh.solved_problems
+    )
+    merged_solved = enrich_solved_problems_with_submissions(
+        merged_solved, merged_submissions
     )
 
     # LeetCode's profile query returns complete server-side totals.

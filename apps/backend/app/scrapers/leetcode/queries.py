@@ -59,32 +59,6 @@ query userProfile($username: String!) {
 """
 
 # Public
-RECENT_ACCEPTED_QUERY = """
-query recentAccepted($username: String!, $limit: Int!) {
-    recentAcSubmissionList(username: $username, limit: $limit) {
-        id
-        title
-        titleSlug
-        timestamp
-    }
-}
-"""
-
-# Public
-RECENT_SUBMISSIONS_QUERY = """
-query recentSubmissions($username: String!, $limit: Int!) {
-    recentSubmissionList(username: $username, limit: $limit) {
-        id
-        title
-        titleSlug
-        timestamp
-        statusDisplay
-        lang
-    }
-}
-"""
-
-# Public
 CALENDAR_QUERY = """
 query userCalendar($username: String!, $year: Int!) {
     matchedUser(username: $username) {
@@ -112,6 +86,28 @@ query userProgressQuestionList($filters: UserProgressQuestionListInput) {
             topicTags {
                 name
             }
+        }
+    }
+}
+"""
+
+# Authenticated. The SIGNED-IN user's full submission history (takes no username):
+# this is the query behind the website's /submissions/ page. The public
+# recentSubmissionList feed is hard-capped at 20 rows and is not used; this one
+# pages the whole history. The server returns at most 20 rows per request and
+# ignores larger limits, so the walk advances by `offset` one page at a time.
+SUBMISSION_LIST_QUERY = """
+query submissionList($offset: Int!, $limit: Int!, $questionSlug: String) {
+    submissionList(offset: $offset, limit: $limit, questionSlug: $questionSlug) {
+        hasNext
+        submissions {
+            id
+            statusDisplay
+            lang
+            timestamp
+            title
+            titleSlug
+            frontendId
         }
     }
 }
