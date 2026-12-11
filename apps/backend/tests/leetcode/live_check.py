@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.config import get_settings
+from app.scrapers.leetcode.normalizer import _identity_key
 from app.scrapers.leetcode.scraper import LeetCodeScraper
 
 OUTPUT = Path(__file__).with_name("live_output.json")
@@ -29,7 +30,31 @@ def run_checks(data) -> list[dict]:
     stats, solved, meta = data.statistics, data.solved_problems, data.metadata
     by_diff = Counter(p.difficulty.value for p in solved)
     urls = [str(p.problem_url) for p in solved]
-    stamps = [p.last_submitted_at for p in solved] + [s.submitted_at for s in data.recent_submissions]
+    stamps = [
+        stamp
+        for problem in solved
+        for stamp in (problem.first_submitted_at, problem.last_submitted_at)
+    ] + [s.submitted_at for s in data.recent_submissions]
+
+    # first/last_submitted_at must be derived from the ACCEPTED submissions (the successful
+    # solves), never from a failed re-attempt. The join key is the adapter's own.
+    accepted: dict[str, list] = {}
+    for sub in data.recent_submissions:
+        if (sub.status or "").strip().lower() != "accepted" or sub.submitted_at is None:
+            continue
+        accepted.setdefault(_identity_key(sub.problem_url, sub.problem_id, sub.problem_title), []).append(
+            sub.submitted_at
+        )
+    time_mismatches = []
+    for problem in solved:
+        times = accepted.get(_identity_key(problem.problem_url, problem.problem_id, problem.title) or "")
+        if not times:
+            continue
+        if problem.first_submitted_at != min(times) or problem.last_submitted_at != max(times):
+            time_mismatches.append(
+                f"{problem.problem_id}: first={problem.first_submitted_at} last={problem.last_submitted_at} "
+                f"accepted=[{min(times)}, {max(times)}]"
+            )
 
     act = data.activity
     days = sorted(act.daily_counts) if act else []
@@ -46,6 +71,13 @@ def run_checks(data) -> list[dict]:
         check("recent submissions present", len(data.recent_submissions) > 0, f"{len(data.recent_submissions)} items"),
         check("failed attempts kept", any(s.status != "Accepted" for s in data.recent_submissions),
               str(dict(Counter(s.status for s in data.recent_submissions)))),
+        check("submission history reaches the profile total",
+              stats.total_submissions is None or len(data.recent_submissions) >= stats.total_submissions,
+              f"{len(data.recent_submissions)} stored vs {stats.total_submissions} reported"),
+        check("no duplicate submissions",
+              len({s.submission_id for s in data.recent_submissions}) == len(data.recent_submissions)),
+        check("submission history section did not fail",
+              "recent_submissions" not in meta.failed_sections, str(meta.failed_sections)),
         check("calendar present", data.activity is not None and bool(data.activity.daily_counts)),
         check("calendar covers every active year",
               act is not None and set(act.active_years) <= set(years_with_data),
@@ -74,6 +106,10 @@ def run_checks(data) -> list[dict]:
               == (stats.easy_solved, stats.medium_solved, stats.hard_solved),
               f"fetched={dict(by_diff)}"),
         check("no UNKNOWN difficulty", by_diff["unknown"] == 0),
+        check("first/last_submitted_at come from the accepted history",
+              not time_mismatches,
+              f"{len(time_mismatches)} mismatches"
+              + (f"; e.g. {time_mismatches[0]}" if time_mismatches else "")),
         check("all timestamps timezone-aware", all(t is None or t.tzinfo is not None for t in stamps)),
         check("is_complete", meta.is_complete, f"failed_sections={meta.failed_sections}"),
     ]
