@@ -1,0 +1,175 @@
+/* Submission bubble calendar. Mirrors the ink-outlined card look of .difficulty in globals.css. */
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 18px 20px;
+  border: var(--sk-bw) solid var(--sk-ink);
+  border-radius: var(--sk-r);
+  background: var(--sk-card);
+  box-shadow: var(--sk-sh-sm);
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.header h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.summary {
+  color: var(--mute);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  padding: 3px 10px;
+  border: 2.4px solid var(--sk-ink);
+  border-radius: 999px;
+  background: var(--sk-card);
+  color: var(--sk-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.chip:focus-visible {
+  outline: 3px solid var(--sk-pri);
+  outline-offset: 2px;
+}
+
+.chipActive {
+  background: var(--sk-pri);
+  color: #ffffff;
+}
+
+.scroll {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.svg {
+  display: block;
+  width: 100%;
+  min-width: 760px;
+  height: auto;
+}
+
+.axis {
+  fill: var(--mute);
+  font-size: 10px;
+  font-family: inherit;
+}
+
+.caption {
+  min-height: 1.4em;
+  margin: 0;
+  color: var(--sk-ink);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  color: var(--mute);
+  font-size: 12px;
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.dotOk {
+  background: #2bb8a3;
+}
+
+.dotFail {
+  background: #ff5fa8;
+}
+
+.dotNone {
+  background: var(--sk-track);
+}
+
+.dotPulse {
+  border: 2px solid var(--sk-pri);
+  background: transparent;
+}
+
+.note {
+  margin: 0;
+  color: var(--mute);
+  font-size: 12px;
+}
+
+/* Pulse on the current streak's newest day and on the busiest day. */
+.ripple {
+  fill: none;
+  stroke-width: 1.6;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ripple 2.4s ease-out infinite;
+  pointer-events: none;
+}
+
+.rippleStreak {
+  stroke: var(--sk-pri);
+}
+
+.ripplePeak {
+  stroke: var(--sk-acc);
+  animation-delay: 1.2s;
+}
+
+@keyframes ripple {
+  0% {
+    transform: scale(1);
+    opacity: 0.8;
+  }
+
+  100% {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ripple {
+    animation: none;
+    opacity: 0.55;
+    transform: scale(1.7);
+  }
+}
