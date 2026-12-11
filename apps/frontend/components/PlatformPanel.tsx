@@ -9,6 +9,7 @@ import EmptyState from "./EmptyState";
 import ErrorState from "./ErrorState";
 import RefreshBar from "./RefreshBar";
 import { StatsGrid } from "./StatsGrid";
+import { SubmissionBubbleCalendar } from "./SubmissionBubbleCalendar";
 
 /** Explains where a platform's easy/medium/hard split comes from, when it is not obvious. */
 function difficultyNoteFor(platform: string, counted: boolean): string | null {
@@ -115,6 +116,7 @@ export default function PlatformPanel({ platform, state, onRefresh }: PlatformPa
       <StatsGrid stats={stats} />
       <ContestPanel contest={snapshot.statistics.contest} />
       <DifficultyBreakdown mix={stats.difficulty} note={difficultyNote} />
+      <SubmissionBubbleCalendar snapshot={snapshot} />
     </article>
   );
 }
