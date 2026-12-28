@@ -45,7 +45,7 @@ Your **passwords, tokens and cookies are not saved in the Gist**. They stay in y
 
 ### What stays in your browser
 
-To load faster, the dashboard keeps a temporary copy of your profile and stats in your browser's storage. The browser also remembers your theme, your light or dark mode, and your custom colour if you made one (see [Themes and dark mode]({{ site.baseurl }}{% link dashboard.md %}#themes-and-dark-mode)). None of this is sent anywhere. It is only on the device you opened the dashboard on. Clearing the site's data in your browser removes it.
+To load faster, the dashboard keeps a temporary copy of your profile, stats and platform icons in your browser's storage. The browser also remembers your theme, your light or dark mode, and your custom colour if you made one (see [Themes and dark mode]({{ site.baseurl }}{% link dashboard.md %}#themes-and-dark-mode)). None of this is sent anywhere. It is only on the device you opened the dashboard on. Clearing the site's data in your browser removes it.
 
 ## What your credentials are used for
 

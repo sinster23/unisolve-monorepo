@@ -9,7 +9,9 @@ import pytest
 
 from app.api.deps import get_refresh_service, get_store
 from app.config import Settings, get_settings
+from app.api.routes import profile as profile_route
 from app.main import app
+from app.platform_icons import PLATFORM_ICONS
 from app.services import RefreshResult, RefreshStatus
 from app.storage import StoredSnapshot
 from tests.storage.helpers import data
@@ -73,7 +75,7 @@ async def test_profile_returns_public_gist_url(api):
     assert response.json() == {
         "gist_id": "g1",
         "gist_url": GIST_URL,
-        "configured_platforms": [],
+        "configured_platforms": {},
         "owner": None,
     }
 
@@ -82,7 +84,33 @@ async def test_profile_lists_platforms_with_env_setup(api):
     async with api(settings=Settings(_env_file=None, codeforces_username="cf")) as client:
         response = await client.get("/api/profile")
     assert response.status_code == 200
-    assert response.json()["configured_platforms"] == ["codeforces"]
+    assert response.json()["configured_platforms"] == {
+        "codeforces": "https://cdn.simpleicons.org/codeforces"
+    }
+
+
+async def test_profile_returns_empty_string_when_platform_missing_from_icon_store(
+    api, monkeypatch
+):
+    monkeypatch.setattr(profile_route, "PLATFORM_ICONS", {})
+    settings = Settings(
+        _env_file=None,
+        profile_file=NO_PROFILE_FILE,
+        code360_studio_rt="rt",
+        code360_ninja_token="nt",
+    )
+    async with api(settings=settings) as client:
+        app.dependency_overrides[get_refresh_service] = lambda: type(
+            "S", (), {"supported_platforms": ("code360",)}
+        )()
+        response = await client.get("/api/profile")
+    assert response.status_code == 200
+    assert response.json()["configured_platforms"] == {"code360": ""}
+
+
+def test_configured_platform_icons_are_http_urls():
+    for url in PLATFORM_ICONS.values():
+        assert url.startswith(("https://", "http://"))
 
 
 def write_profile(tmp_path: Path, content: object) -> Path:

@@ -1153,7 +1153,21 @@ a.dashboard-header__username:hover {
   border: 2px solid var(--sk-ink);
   border-radius: 50%;
   background: var(--chip);
+  color: var(--sk-ink);
   font: italic 800 14px/1 var(--sk-heading);
+}
+
+.recent-row__icon {
+  display: block;
+  width: 60%;
+  height: 60%;
+  background-color: currentColor;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size: contain;
+  mask-size: contain;
 }
 
 .recent-row__body {

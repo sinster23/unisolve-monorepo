@@ -7,6 +7,7 @@ from app.api.deps import get_refresh_service, get_store
 from app.api.schemas import ProfileResponse
 from app.config import Settings, get_settings
 from app.owner import load_owner_profile
+from app.platform_icons import PLATFORM_ICONS
 from app.services import RefreshService
 from app.storage import GistStore, StorageError
 from app.tools.github_gist import GitHubGistError
@@ -49,10 +50,10 @@ async def get_profile(
     return ProfileResponse(
         gist_id=store.gist_id if gist_url else None,
         gist_url=gist_url,
-        configured_platforms=[
-            platform
+        configured_platforms={
+            platform: (PLATFORM_ICONS.get(platform) or "").strip()
             for platform in service.supported_platforms
             if settings.is_platform_configured(platform)
-        ],
+        },
         owner=owner,
     )

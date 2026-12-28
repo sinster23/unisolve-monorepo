@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { formatAbsoluteTime, formatRelativeTime } from "@/lib/format";
+import { iconUrlFor } from "@/lib/svg-cache";
 import {
   buildSubmissionRows,
   filterOptions,
@@ -17,6 +18,7 @@ import {
   useBackgroundLanguageGrouping,
   useBackgroundTopicGrouping,
 } from "@/lib/use-background-grouping";
+import { PlatformBadge } from "./PlatformBadge";
 import { isHttpUrl } from "./RecentActivity";
 import styles from "./SubmissionsPage.module.css";
 import { ThemedSelect, type ThemedSelectOption } from "./ThemedSelect";
@@ -69,11 +71,16 @@ function withAll(
 
 export interface SubmissionsPageProps {
   snapshots: PlatformData[];
+  platformIcons?: Record<string, string>;
   onBack: () => void;
 }
 
 /** Every loaded submission across platforms, with filters and date sorting. */
-export default function SubmissionsPage({ snapshots, onBack }: SubmissionsPageProps) {
+export default function SubmissionsPage({
+  snapshots,
+  platformIcons,
+  onBack,
+}: SubmissionsPageProps) {
   const [platform, setPlatform] = useState(ALL);
   const [result, setResult] = useState<ResultFilter>("all");
   const [language, setLanguage] = useState(ALL);
@@ -254,9 +261,10 @@ export default function SubmissionsPage({ snapshots, onBack }: SubmissionsPagePr
               key={row.id}
               className={`recent-row ${styles.row} ${row.accepted ? styles.rowOk : styles.rowFail}`}
             >
-              <span className="recent-row__badge" aria-hidden="true">
-                {row.platform.charAt(0).toUpperCase()}
-              </span>
+              <PlatformBadge
+                platform={row.platform}
+                iconUrl={iconUrlFor(row.platform, platformIcons)}
+              />
 
               <div className="recent-row__body">
                 <p className="recent-row__title">

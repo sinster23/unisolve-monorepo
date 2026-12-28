@@ -1,5 +1,7 @@
 import { formatAbsoluteTime, formatRelativeTime } from "@/lib/format";
+import { iconUrlFor } from "@/lib/svg-cache";
 import type { RecentItem } from "@/lib/unified-analytics";
+import { PlatformBadge } from "./PlatformBadge";
 
 /** Only plain web links become links; anything else is shown as text. */
 export function isHttpUrl(url: string | null): url is string {
@@ -8,13 +10,14 @@ export function isHttpUrl(url: string | null): url is string {
 
 export interface RecentActivityProps {
   items: RecentItem[];
+  platformIcons?: Record<string, string>;
 
   /** When given, a button opens the full Submissions page. */
   onViewAll?: () => void;
 }
 
 /** The newest submissions across all platforms. Renders nothing when there are none. */
-export function RecentActivity({ items, onViewAll }: RecentActivityProps) {
+export function RecentActivity({ items, platformIcons, onViewAll }: RecentActivityProps) {
   if (items.length === 0) return null;
 
   return (
@@ -32,9 +35,10 @@ export function RecentActivity({ items, onViewAll }: RecentActivityProps) {
       <ul className="recent__list">
         {items.map((item) => (
           <li key={`${item.platform}-${item.at}-${item.title}`} className="recent-row">
-            <span className="recent-row__badge" aria-hidden="true">
-              {item.platform.charAt(0).toUpperCase()}
-            </span>
+            <PlatformBadge
+              platform={item.platform}
+              iconUrl={iconUrlFor(item.platform, platformIcons)}
+            />
 
             <div className="recent-row__body">
               <p className="recent-row__title">

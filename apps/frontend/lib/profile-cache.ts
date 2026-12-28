@@ -28,7 +28,12 @@ export function readProfileCache(): ProfileResponse | null {
     if (!raw) return null;
     const entry = JSON.parse(raw) as Entry;
     const fresh = Date.now() - entry.savedAt < TTL_MS;
-    const valid = Boolean(entry.profile?.gist_url) && Array.isArray(entry.profile?.configured_platforms);
+    const cp = entry.profile?.configured_platforms;
+    const valid =
+      Boolean(entry.profile?.gist_url) &&
+      typeof cp === "object" &&
+      cp !== null &&
+      !Array.isArray(cp);
     if (!fresh || !valid) {
       store.removeItem(KEY);
       return null;

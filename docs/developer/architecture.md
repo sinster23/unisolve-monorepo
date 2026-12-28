@@ -48,13 +48,14 @@ All backend code is under `apps/backend/app`.
 | `storage/` | `GistStore`: saving and loading snapshots, and the rules about what may be saved |
 | `tools/github_gist/` | A small client for the GitHub Gist API |
 | `owner.py` | Loads `profile.json` and the `PROFILE_*` overrides |
+| `platform_icons.py` | Maps each platform key to its full icon SVG URL |
 
 ### API routes
 
 | Route | What it does |
 |-------|--------------|
 | `GET /api/health` | Returns `{"status": "ok"}`. `/health` also works for uptime probes. |
-| `GET /api/profile` | Returns the Gist link, the platforms that are configured and your profile details. It creates the Gist if there is none yet, and copies `profile.json` into it when it changed. |
+| `GET /api/profile` | Returns the Gist link, `configured_platforms` (each configured platform key mapped to its icon SVG URL, or `""` when unmapped), and your profile details. It creates the Gist if there is none yet, and copies `profile.json` into it when it changed. |
 | `POST /api/refresh/{platform}` | Refreshes one platform if its saved data is stale, and links to its Gist file. The snapshot is included only when the refresh saved new data (`updated: true`); otherwise `snapshot` is `null`. |
 
 A refresh answers `404` for an unsupported platform, `409` for a platform that has nothing configured in `.env`, and `502` when the platform fails or the Gist cannot be saved.
@@ -93,7 +94,8 @@ See [Privacy and FAQ]({{ site.baseurl }}{% link privacy-and-faq.md %}#what-is-in
 
 The frontend is a Next.js app with static export, written in TypeScript. It has no code that is specific to one platform:
 
-- It asks `GET /api/profile` which platforms are configured, and builds the tabs from that list.
+- It asks `GET /api/profile` which platforms are configured (and their icon SVG URLs), and builds the tabs from those keys.
+- In Recent Activity and Submissions rows, it downloads each platform's base SVG once, caches it in memory and `localStorage` (`lib/svg-cache.ts`), and renders it monochrome with a CSS mask (`--sk-ink`) so theme and light/dark switches never re-fetch; missing URLs and failed fetches fall back to the platform's initial letter.
 - It reads the snapshots from the Gist straight from GitHub, without a token, and keeps a copy in the browser's storage so the page loads fast.
 - It calls `POST /api/refresh/{platform}` when a refresh is needed, through a small queue.
 - The Unified tab and the analytics are worked out in the browser from the snapshots (`lib/unified-*.ts`).
