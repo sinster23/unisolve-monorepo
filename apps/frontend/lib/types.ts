@@ -143,9 +143,9 @@ export interface ProfileResponse {
   gist_url: string | null;
 
   /**
-   * Platforms with usernames or credentials configured in the backend.
+   * Configured platform keys mapped to their icon SVG URLs.
    */
-  configured_platforms: string[];
+  configured_platforms: Record<string, string>;
 
   /**
    * Public details about the profile owner (from the backend's profile.json). Null or

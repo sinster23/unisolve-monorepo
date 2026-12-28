@@ -56,6 +56,7 @@ export interface DashboardData {
    */
   owner: OwnerProfile | null;
   platforms: string[];
+  platformIcons: Record<string, string>;
   states: Record<string, PlatformState>;
 
   /** Platforms that could not be loaded during the initial load. */
@@ -378,7 +379,7 @@ export function useDashboardData(): DashboardData {
     if (!isCurrent()) return;
 
     let activeProfile = profileResult.profile;
-    const names = activeProfile.configured_platforms;
+    const names = Object.keys(activeProfile.configured_platforms);
 
     if (names.length === 0) {
       updateProfile(activeProfile);
@@ -408,7 +409,7 @@ export function useDashboardData(): DashboardData {
         const gistResult = await resolveGistSnapshots(activeProfile, isCurrent, updateProfile);
         if (!isCurrent()) return;
         if (gistResult.kind === "ok") setGistOwner(gistResult.owner);
-        const targetNames = gistResult.profile.configured_platforms;
+        const targetNames = Object.keys(gistResult.profile.configured_platforms);
 
         if (gistResult.kind === "failed") {
           // Keep local cached data; only fetch adapters that have no local data at all.
@@ -444,7 +445,7 @@ export function useDashboardData(): DashboardData {
     if (!isCurrent()) return;
     activeProfile = gistResult.profile;
     if (gistResult.kind === "ok") setGistOwner(gistResult.owner);
-    const targetNames = activeProfile.configured_platforms;
+    const targetNames = Object.keys(activeProfile.configured_platforms);
     updateProfile(activeProfile);
 
     if (targetNames.length === 0) {
@@ -541,12 +542,16 @@ export function useDashboardData(): DashboardData {
     [gistOwner, profile],
   );
 
+  const platformIcons = useMemo(() => profile?.configured_platforms ?? {}, [profile]);
+  const platforms = useMemo(() => Object.keys(platformIcons), [platformIcons]);
+
   return {
     phase,
     profile,
     profileError,
     owner,
-    platforms: profile?.configured_platforms ?? [],
+    platforms,
+    platformIcons,
     states,
     loadErrors,
     progress,

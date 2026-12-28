@@ -22,6 +22,7 @@ export default function Home() {
     profileError,
     owner,
     platforms,
+    platformIcons,
     states,
     loadErrors,
     progress,
@@ -153,7 +154,11 @@ export default function Home() {
               <p>Add at least one platform username or credential in the backend configuration.</p>
             </section>
           ) : view === "submissions" ? (
-            <SubmissionsPage snapshots={loadedSnapshots} onBack={closeSubmissions} />
+            <SubmissionsPage
+              snapshots={loadedSnapshots}
+              platformIcons={platformIcons}
+              onBack={closeSubmissions}
+            />
           ) : (
             <>
               <nav className="platform-tabs" aria-label="Developer platforms">
@@ -219,6 +224,7 @@ export default function Home() {
               {active === UNIFIED_TAB ? (
                 <OverviewPanel
                   platforms={platforms}
+                  platformIcons={platformIcons}
                   states={states}
                   onRefreshAll={() => {
                     void Promise.all(platforms.map((platform) => refresh(platform)));

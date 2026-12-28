@@ -26,6 +26,7 @@ import { SubmissionBubbleCalendar } from "./SubmissionBubbleCalendar";
 
 interface OverviewPanelProps {
   platforms: string[];
+  platformIcons?: Record<string, string>;
   states: Record<string, PlatformState>;
 
   /** Ask the backend to check every platform again. */
@@ -41,6 +42,7 @@ interface OverviewPanelProps {
  */
 export default function OverviewPanel({
   platforms,
+  platformIcons,
   states,
   onRefreshAll,
   onOpenSubmissions,
@@ -229,7 +231,7 @@ export default function OverviewPanel({
       </div>
 
       <div className="u-section">
-        <RecentActivity items={recent} onViewAll={onOpenSubmissions} />
+        <RecentActivity items={recent} platformIcons={platformIcons} onViewAll={onOpenSubmissions} />
       </div>
     </article>
   );

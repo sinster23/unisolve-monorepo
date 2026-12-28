@@ -216,7 +216,9 @@ function profilePayload(platforms: string[], gistUrl: string | null = GIST_URL):
   return {
     gist_id: gistUrl ? (gistUrl.split("/").pop() ?? null) : null,
     gist_url: gistUrl,
-    configured_platforms: platforms,
+    configured_platforms: Object.fromEntries(
+      platforms.map((platform) => [platform, `https://cdn.simpleicons.org/${platform}`]),
+    ),
   };
 }
 

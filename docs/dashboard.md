@@ -116,7 +116,7 @@ Each platform gets a card showing its share of your total solved problems, with 
 
 ## Recent activity (Unified tab)
 
-A list of your eight newest submissions across all platforms. When a platform gave a link for the problem, its title opens the problem in a new tab.
+A list of your eight newest submissions across all platforms, each showing the platform's monochrome icon (or its initial letter if the icon could not be loaded). When a platform gave a link for the problem, its title opens the problem in a new tab.
 
 Press **View all submissions →** in the header of this section to open the full [Submissions page](#submissions-page).
 
@@ -146,7 +146,7 @@ Above the list, a line such as "12 of 340 submissions" shows how many match. **C
 
 ### Reading the list
 
-Each row shows the problem title, the platform, the language and when you submitted it. Hover over the time to see the exact date. Under it are a difficulty tag and up to three topic tags (**+2** means two more). On the right is the result: **Accepted**, or the platform's own wording for a failure, such as "Wrong Answer".
+Each row shows the platform's icon (or initial letter), the problem title, the platform, the language and when you submitted it. Hover over the time to see the exact date. Under it are a difficulty tag and up to three topic tags (**+2** means two more). On the right is the result: **Accepted**, or the platform's own wording for a failure, such as "Wrong Answer".
 
 **Click a problem title** to open that problem on its platform in a new tab. A title that is not a link means the platform gave no link for it.
 

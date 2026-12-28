@@ -27,9 +27,10 @@ tests {
   
   test("lists the platforms that have env setup", () => {
     if (res.status !== 200) return;
-    expect(res.body.configured_platforms).to.be.an("array");
-    res.body.configured_platforms.forEach((platform) => {
+    expect(res.body.configured_platforms).to.be.an("object");
+    Object.entries(res.body.configured_platforms).forEach(([platform, iconUrl]) => {
       expect(platform).to.be.a("string").and.not.empty;
+      expect(iconUrl).to.be.a("string");
     });
   });
 }

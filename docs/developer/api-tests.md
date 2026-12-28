@@ -44,7 +44,7 @@ If you have `CODECHEF_USERNAME` filled in, change `unconfiguredPlatform` to a pl
 | Request | Route | Expected |
 |---------|-------|----------|
 | `health/health-check.bru` | `GET /api/health` | Always `200` |
-| `profile/get-profile.bru` | `GET /api/profile` | `200` with a Gist link and the configured platforms. The test also accepts `404`, but the current route does not return it: if the Gist cannot be reached, the route answers `200` with empty Gist fields, and the Gist assertion then fails. |
+| `profile/get-profile.bru` | `GET /api/profile` | `200` with a Gist link and `configured_platforms` (each configured platform mapped to its icon URL string). The test also accepts `404`, but the current route does not return it: if the Gist cannot be reached, the route answers `200` with empty Gist fields, and the Gist assertion then fails. |
 | `refresh/refresh-configured.bru` | `POST /api/refresh/{platform}` | `200` with a link to the Gist file; `snapshot` is present only when `updated` is `true`, otherwise `null` |
 | `refresh/refresh-unconfigured.bru` | `POST /api/refresh/{platform}` | `409` because the platform is not configured |
 | `refresh/refresh-unknown.bru` | `POST /api/refresh/{platform}` | `404` for a name that is not a folder in `app/scrapers` |

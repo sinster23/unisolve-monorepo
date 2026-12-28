@@ -132,8 +132,9 @@ Add `apps/backend/tests/<key>/test_<key>_fetch_all.py`. Tests are plain `pytest`
 
 An optional `live_check.py` next to the tests is a handy script for trying the adapter against the real platform by hand. Name it so `pytest` does not collect it (the collected pattern is `test_*.py`).
 
-### 8. Document it
+### 8. Add the icon and document it
 
+- Add `<key>` and its full SVG URL to `PLATFORM_ICONS` in `apps/backend/app/platform_icons.py`. If omitted, `GET /api/profile` returns `""` for the icon and the dashboard falls back to the platform's initial letter.
 - Add a page under `docs/configuration/` for the platform, following the others, and add it to the table in `docs/configuration/index.md`.
 - Add it to the platform list in `README.md`.
 - Add any new error message to [Troubleshooting]({{ site.baseurl }}{% link troubleshooting.md %}), using the exact text from the code.
