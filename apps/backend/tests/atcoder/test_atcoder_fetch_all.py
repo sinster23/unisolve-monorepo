@@ -351,3 +351,105 @@ async def test_permanent_practice_contests_are_not_counted_as_attended():
 
     assert data.statistics.contest is not None
     assert data.statistics.contest.contests_attended == 1
+
+
+async def test_full_run_fills_topics_by_matching_url_with_limit_200():
+    contests = [
+        {
+            "id": "dp",
+            "start_epoch_second": 0,
+            "duration_second": 1000,
+            "title": "EDPC",
+            "rate_change": "-",
+        },
+        {
+            "id": "tessoku-book",
+            "start_epoch_second": 0,
+            "duration_second": 1000,
+            "title": "Tessoku",
+            "rate_change": "-",
+        },
+    ]
+    problems = [
+        {
+            "id": "dp_a",
+            "contest_id": "tessoku-book",
+            "problem_index": "A",
+            "name": "A. Tessoku",
+            "title": "A. Tessoku",
+        }
+    ]
+    tagged_problems = [
+        {
+            "Problem_Link": "https://atcoder.jp/contests/dp/tasks/dp_a",
+            "Tags": "dp, optimization",
+        },
+        {
+            "Problem_Link": "https://atcoder.jp/contests/tessoku-book/tasks/dp_a",
+            "Tags": "implementation, dp, linear dp",
+        },
+    ]
+    rows = [
+        at_submission(1, 1000, problem_id="dp_a", contest_id="tessoku-book"),
+        at_submission(2, 1100, problem_id="abc100_a", contest_id="abc100", result="WA"),
+    ]
+    client = FakeAtCoderClient(
+        rows,
+        contests=contests,
+        problems=problems,
+        tagged_problems=tagged_problems,
+    )
+    scraper = scraper_for(client)
+
+    data = await scraper.fetch_all()
+    await scraper.close()
+
+    # Only the accepted submission triggers a topic lookup, with limit=200.
+    assert client.topic_requests == [("dp_a", 200)]
+    assert len(data.solved_problems) == 1
+    assert data.solved_problems[0].topics == ["implementation", "dp", "linear dp"]
+    assert data.metadata.failed_sections == []
+    assert data.metadata.solved_problems_status is CollectionStatus.COMPLETE
+
+
+async def test_topic_lookup_failure_leaves_topics_empty_and_metadata_untouched():
+    rows = [at_submission(1, 1000, problem_id="abc100_a")]
+    client = FakeAtCoderClient(rows, fail_topics=True)
+    scraper = scraper_for(client)
+
+    data = await scraper.fetch_all()
+    await scraper.close()
+
+    assert client.topic_requests == [("abc100_a", 200)]
+    assert data.solved_problems[0].topics == []
+    assert data.metadata.failed_sections == []
+    assert data.metadata.solved_problems_status is CollectionStatus.COMPLETE
+    assert data.metadata.is_complete is True
+
+
+async def test_topic_api_unexpected_error_and_outage_short_circuit_without_failing(
+    monkeypatch,
+):
+    rows = [
+        at_submission(i + 1, 1000 + i, problem_id=f"abc100_{chr(97 + i)}")
+        for i in range(10)
+    ]
+    client = FakeAtCoderClient(rows)
+
+    async def broken_fetch(search: str, *, limit: int = 200):
+        client.topic_requests.append((search, limit))
+        raise TimeoutError("topics api down")
+
+    monkeypatch.setattr(client, "fetch_topics_search", broken_fetch)
+    scraper = scraper_for(client)
+
+    data = await scraper.fetch_all()
+    await scraper.close()
+
+    # Stops after the first failed batch (8 requests) instead of hammering all 10.
+    assert len(client.topic_requests) == 8
+    assert len(data.solved_problems) == 10
+    assert all(p.topics == [] for p in data.solved_problems)
+    assert data.metadata.failed_sections == []
+    assert data.metadata.solved_problems_status is CollectionStatus.COMPLETE
+    assert data.metadata.is_complete is True

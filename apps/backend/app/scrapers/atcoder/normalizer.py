@@ -127,6 +127,48 @@ def problem_contest(
     return fallback
 
 
+def _normalize_problem_url(url: object) -> str | None:
+    if url is None:
+        return None
+    raw = str(url).strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.netloc:
+        path = unquote(parsed.path).rstrip("/")
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
+    return unquote(raw).rstrip("/")
+
+
+def parse_topic_tags(raw_tags: str | None) -> list[str]:
+    """Split comma-separated topic tags, preserving order and uniqueness."""
+    if not raw_tags:
+        return []
+    seen: set[str] = set()
+    topics: list[str] = []
+    for part in raw_tags.split(","):
+        tag = part.strip()
+        if tag and tag not in seen:
+            seen.add(tag)
+            topics.append(tag)
+    return topics
+
+
+def extract_problem_topics(
+    items: Iterable[Mapping[str, object]],
+    problem_url: object,
+) -> list[str]:
+    """Return parsed `Tags` for the item whose `Problem_Link` matches `problem_url`."""
+    target = _normalize_problem_url(problem_url)
+    if not target:
+        return []
+    for item in items:
+        if _normalize_problem_url(item.get("Problem_Link")) == target:
+            raw_tags = item.get("Tags")
+            return parse_topic_tags(raw_tags if isinstance(raw_tags, str) else None)
+    return []
+
+
 # ---- solved problems -----------------------------------------------------------
 def normalize_solved_problems(
     submissions: Iterable[ATSubmission],
@@ -387,7 +429,7 @@ def merge_submissions(
     return out, added
 
 
-def _solved_key(problem: SolvedProblem) -> str:
+def solved_key(problem: SolvedProblem) -> str:
     """Stable merge key for a solved problem, falling back to its title."""
     return problem.problem_id or f"title:{problem.title.strip().casefold()}"
 
@@ -402,11 +444,11 @@ def merge_solved_problems(
     a metadata miss, so the stored title wins.
     """
     warnings: list[str] = []
-    by_key = {_solved_key(p): p for p in previous}
+    by_key = {solved_key(p): p for p in previous}
     merged = dict(by_key)
 
     for problem in fresh:
-        key = _solved_key(problem)
+        key = solved_key(problem)
         old = by_key.get(key)
         if old is None:
             merged[key] = problem

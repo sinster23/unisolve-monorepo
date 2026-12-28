@@ -92,6 +92,7 @@ class FakeAtCoderClient:
         problems: list[dict] | None = None,
         models: dict | None = None,
         contests: list[dict] | None = None,
+        tagged_problems: list[dict] | None = None,
         fail_ac_rank: bool = False,
         fail_ac_rank_404: bool = False,
         fail_streak_rank: bool = False,
@@ -99,6 +100,7 @@ class FakeAtCoderClient:
         fail_problems: bool = False,
         fail_problem_models: bool = False,
         fail_contests: bool = False,
+        fail_topics: bool = False,
         fail_submissions_call: int | None = None,
         not_found: bool = False,
         user_exists: bool | None = None,
@@ -111,6 +113,7 @@ class FakeAtCoderClient:
         self.problems = problems if problems is not None else DEFAULT_PROBLEMS
         self.models = models if models is not None else DEFAULT_MODELS
         self.contests = contests if contests is not None else DEFAULT_CONTESTS
+        self.tagged_problems = list(tagged_problems or [])
         self.fail_ac_rank = fail_ac_rank
         self.fail_ac_rank_404 = fail_ac_rank_404
         self.fail_streak_rank = fail_streak_rank
@@ -118,11 +121,13 @@ class FakeAtCoderClient:
         self.fail_problems = fail_problems
         self.fail_problem_models = fail_problem_models
         self.fail_contests = fail_contests
+        self.fail_topics = fail_topics
         self.fail_submissions_call = fail_submissions_call
         self.not_found = not_found
         self.user_exists_result = not not_found if user_exists is None else user_exists
         self.profile_checks: list[str] = []
         self.submission_requests: list[int] = []
+        self.topic_requests: list[tuple[str, int]] = []
         self.calls: list[str] = []
         self._status_call = 0
 
@@ -173,6 +178,20 @@ class FakeAtCoderClient:
         self.profile_checks.append(handle)
         return self.user_exists_result
 
+    async def fetch_topics_search(
+        self, search: str, *, limit: int = queries.TOPICS_SEARCH_LIMIT
+    ) -> list[dict]:
+        self.topic_requests.append((search, limit))
+        if self.fail_topics:
+            raise RequestError("topics boom")
+        needle = search.lower()
+        matches = [
+            item
+            for item in self.tagged_problems
+            if needle in (item.get("Problem_Link") or "").split("/")[-1].lower()
+        ]
+        return matches[:limit]
+
     async def close(self) -> None:
         pass
 
@@ -214,6 +233,7 @@ def stored_problem(
     pid: str = "abc100_a",
     title: str = "A. Test",
     difficulty: Difficulty = Difficulty.EASY,
+    topics: list[str] | None = None,
 ) -> SolvedProblem:
     return SolvedProblem(
         problem_id=pid,
@@ -221,7 +241,7 @@ def stored_problem(
         difficulty=difficulty,
         first_submitted_at=datetime.fromtimestamp(ts_first, tz=UTC),
         last_submitted_at=datetime.fromtimestamp(ts_last, tz=UTC),
-        topics=[],
+        topics=list(topics or []),
     )
 
 
