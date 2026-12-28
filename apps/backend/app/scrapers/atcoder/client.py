@@ -12,6 +12,7 @@ import time
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 from curl_cffi import requests as curl_requests
 
 from app.config import Settings, get_settings
@@ -22,7 +23,12 @@ from app.scrapers.atcoder.exceptions import (
     ResponseParsingError,
     UserNotFoundError,
 )
-from app.scrapers.atcoder.queries import BASE_URL
+from app.scrapers.atcoder.queries import (
+    BASE_URL,
+    TOPICS_PROBLEMS_URL,
+    TOPICS_SEARCH_LIMIT,
+    topics_search_params,
+)
 
 # Desktop and mobile browser/device signatures tested against the API.
 _IMPERSONATIONS = (
@@ -69,6 +75,7 @@ class AtCoderClient:
         min_interval: float = 1.0,
         max_retries: int = 2,
         retry_delay: float = 1.0,
+        topics_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._min_interval = min_interval
@@ -77,12 +84,24 @@ class AtCoderClient:
         self._lock = asyncio.Lock()
         self._next_allowed = 0.0
         self._http: curl_requests.AsyncSession | None = None
+        self._topics_transport = topics_transport
+        self._topics_http: httpx.AsyncClient | None = None
 
     def _session(self) -> curl_requests.AsyncSession:
         # Created lazily so constructing the adapter never touches an event loop.
         if self._http is None:
             self._http = curl_requests.AsyncSession(timeout=self.settings.request_timeout)
         return self._http
+
+    def _topics_session(self) -> httpx.AsyncClient:
+        if self._topics_http is None:
+            self._topics_http = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.settings.request_timeout),
+                headers=_HEADERS,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                transport=self._topics_transport,
+            )
+        return self._topics_http
 
     async def __aenter__(self) -> "AtCoderClient":
         return self
@@ -94,6 +113,9 @@ class AtCoderClient:
         if self._http is not None:
             await self._http.close()
             self._http = None
+        if self._topics_http is not None:
+            await self._topics_http.aclose()
+            self._topics_http = None
 
     async def _throttle(self) -> None:
         """Space request starts at least `min_interval` seconds apart."""
@@ -179,3 +201,57 @@ class AtCoderClient:
         if status >= 400:
             raise RequestError(f"AtCoder returned HTTP {status}.", status_code=status)
         return True
+
+    async def fetch_topics_search(
+        self,
+        search: str,
+        *,
+        limit: int = TOPICS_SEARCH_LIMIT,
+    ) -> list[dict[str, Any]]:
+        """Query the AI-tagged problems endpoint over httpx for parallel lookups."""
+        client = self._topics_session()
+        params = topics_search_params(search, limit)
+        response: httpx.Response | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = await client.get(TOPICS_PROBLEMS_URL, params=params)
+            except httpx.TimeoutException as exc:
+                raise RequestError("AtCoder topics request timed out.") from exc
+            except httpx.HTTPError as exc:
+                raise RequestError(
+                    f"AtCoder topics request failed ({type(exc).__name__})."
+                ) from exc
+
+            if response.status_code in _RATE_LIMIT_STATUSES:
+                if attempt == self._max_retries:
+                    raise RateLimitedError(
+                        f"AtCoder topics rate limit or outage (HTTP {response.status_code}).",
+                        status_code=response.status_code,
+                    )
+                await asyncio.sleep(self._retry_delay * (2**attempt))
+                continue
+            break
+
+        assert response is not None
+        status = response.status_code
+        if status >= 400:
+            raise RequestError(
+                f"AtCoder topics API returned HTTP {status}.",
+                status_code=status,
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ResponseParsingError("AtCoder topics response was not valid JSON.") from exc
+
+        if not isinstance(payload, dict):
+            raise ResponseParsingError("Unexpected AtCoder topics response shape.")
+        if not payload.get("success"):
+            message = str(payload.get("message") or "topics lookup unsuccessful")
+            raise APIError(f"AtCoder topics API error: {message[:300]}", message)
+
+        message = payload.get("message")
+        items = message.get("items") if isinstance(message, dict) else None
+        if not isinstance(items, list):
+            raise ResponseParsingError("AtCoder topics response missing items list.")
+        return [item for item in items if isinstance(item, dict)]

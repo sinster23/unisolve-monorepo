@@ -427,3 +427,66 @@ def test_merge_solved_problems_heals_first_and_moves_last_forward():
     )
     assert by_pid["abc100_a"].title == "A. Test"
     assert any("healed" in w for w in warnings)
+
+
+async def test_incremental_fills_empty_and_new_topics_and_skips_already_tagged():
+    previous = stored_platform_data(
+        rows=[
+            stored_submission(2000, 1000, problem_id="abc100_b"),
+            stored_submission(1999, 900, problem_id="abc100_a"),
+        ],
+        solved=[
+            stored_problem(1000, 1000, pid="abc100_b", topics=["math"]),
+            stored_problem(900, 900, pid="abc100_a", topics=[]),
+        ],
+    )
+    store = FakeStore(previous)
+    rows = [
+        # Overlap / re-submitted AC for abc100_a (present beforehand, empty topics -> fill)
+        at_submission(1999, 900, problem_id="abc100_a"),
+        # Overlap AC for abc100_b (present beforehand, topics present -> skip lookup)
+        at_submission(2000, 1000, problem_id="abc100_b"),
+        # Brand new AC for abc100_c (not present beforehand -> add entry & fill)
+        at_submission(2001, 1100, problem_id="abc100_c"),
+        # Non-AC for abc100_d (must not add entry or fetch topics)
+        at_submission(2002, 1200, problem_id="abc100_d", result="WA"),
+    ]
+    problems = [
+        {"id": "abc100_a", "contest_id": "abc100", "name": "A. Test"},
+        {"id": "abc100_b", "contest_id": "abc100", "name": "B. Test"},
+        {"id": "abc100_c", "contest_id": "abc100", "name": "C. Test"},
+        {"id": "abc100_d", "contest_id": "abc100", "name": "D. Test"},
+    ]
+    tagged_problems = [
+        {
+            "Problem_Link": "https://atcoder.jp/contests/abc100/tasks/abc100_a",
+            "Tags": "implementation, greedy",
+        },
+        {
+            "Problem_Link": "https://atcoder.jp/contests/abc100/tasks/abc100_b",
+            "Tags": "should_not_be_fetched",
+        },
+        {
+            "Problem_Link": "https://atcoder.jp/contests/abc100/tasks/abc100_c",
+            "Tags": "dp, graph",
+        },
+    ]
+    client = FakeAtCoderClient(
+        rows,
+        problems=problems,
+        tagged_problems=tagged_problems,
+        ac_rank={"count": 3, "rank": 41},
+    )
+    scraper = scraper_for(client, store)
+
+    data = await scraper.fetch_all()
+    await scraper.close()
+
+    assert sorted(client.topic_requests) == [("abc100_a", 200), ("abc100_c", 200)]
+    solved = {p.problem_id: p for p in data.solved_problems}
+    assert set(solved) == {"abc100_a", "abc100_b", "abc100_c"}
+    assert solved["abc100_a"].topics == ["implementation", "greedy"]
+    assert solved["abc100_b"].topics == ["math"]
+    assert solved["abc100_c"].topics == ["dp", "graph"]
+    assert data.metadata.failed_sections == []
+    assert data.metadata.solved_problems_status is CollectionStatus.COMPLETE

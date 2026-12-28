@@ -1,5 +1,8 @@
 """AtCoder client tests: fake HTTP session, no network."""
 
+import asyncio
+
+import httpx
 import pytest
 from curl_cffi import requests as curl_requests
 
@@ -174,3 +177,100 @@ async def test_close_closes_session():
     client = make_client(session)
     await client.close()
     assert client._http is None
+
+
+async def test_fetch_topics_search_uses_httpx_in_parallel_with_limit_200():
+    seen_requests: list[tuple[str, dict[str, str]]] = []
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        seen_requests.append((str(request.url.copy_with(query=None)), dict(request.url.params)))
+        search = request.url.params["search"]
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "message": {
+                    "page": 1,
+                    "limit": 200,
+                    "total": 1,
+                    "totalPages": 1,
+                    "items": [
+                        {
+                            "Problem_Link": f"https://atcoder.jp/contests/abc300/tasks/{search}",
+                            "Tags": "implementation, math",
+                        }
+                    ],
+                },
+            },
+        )
+
+    client = AtCoderClient(
+        settings=Settings(_env_file=None),
+        min_interval=10.0,  # proves topics calls do not block on kenkoooo throttle
+        max_retries=0,
+        retry_delay=0.0,
+        topics_transport=httpx.MockTransport(handler),
+    )
+
+    results = await asyncio.gather(
+        client.fetch_topics_search("abc300_a"),
+        client.fetch_topics_search("abc300_b"),
+        client.fetch_topics_search("abc300_c"),
+    )
+    await client.close()
+
+    assert peak_in_flight == 3
+    assert client._topics_http is None
+    assert len(results) == 3
+    assert seen_requests == [
+        (queries.TOPICS_PROBLEMS_URL, {"search": "abc300_a", "limit": "200"}),
+        (queries.TOPICS_PROBLEMS_URL, {"search": "abc300_b", "limit": "200"}),
+        (queries.TOPICS_PROBLEMS_URL, {"search": "abc300_c", "limit": "200"}),
+    ]
+
+
+async def test_fetch_topics_search_retries_rate_limit_and_errors_on_bad_status():
+    responses = iter(
+        [
+            httpx.Response(429),
+            httpx.Response(200, json={"success": True, "message": {"items": []}}),
+            httpx.Response(500),
+        ]
+    )
+    client = AtCoderClient(
+        settings=Settings(_env_file=None),
+        min_interval=0.0,
+        max_retries=1,
+        retry_delay=0.0,
+        topics_transport=httpx.MockTransport(lambda _request: next(responses)),
+    )
+
+    assert await client.fetch_topics_search("abc300_a") == []
+    with pytest.raises(RequestError):
+        await client.fetch_topics_search("abc300_a")
+    await client.close()
+
+
+async def test_fetch_topics_search_wraps_httpx_timeout():
+    def raise_timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    client = AtCoderClient(
+        settings=Settings(_env_file=None),
+        min_interval=0.0,
+        max_retries=0,
+        retry_delay=0.0,
+        topics_transport=httpx.MockTransport(raise_timeout),
+    )
+
+    with pytest.raises(RequestError) as exc_info:
+        await client.fetch_topics_search("abc300_a")
+    assert "timed out" in str(exc_info.value)
+    await client.close()

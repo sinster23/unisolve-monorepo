@@ -22,10 +22,13 @@ failure and the stored JSON is left untouched, so the next run retries the same 
 On a first/full run failures are recorded in metadata and the result is partial.
 """
 
+import asyncio
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, TypeVar
+from urllib.parse import unquote, urlparse
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -36,6 +39,7 @@ from app.models.common import (
     FetchMetadata,
     PlatformData,
     PlatformStatistics,
+    SolvedProblem,
 )
 from app.scrapers.atcoder import normalizer, queries
 from app.scrapers.atcoder.client import AtCoderClient
@@ -58,6 +62,7 @@ from app.storage.exceptions import SnapshotCorruptedError
 T = TypeVar("T")
 
 _PAGE_SIZE = 500  # AtCoder Problems API returns up to 500 submissions per call
+_TOPICS_CONCURRENCY = 8
 
 _SUBMISSIONS = TypeAdapter(list[ATSubmission])
 _RANK = TypeAdapter(ATRank)
@@ -275,6 +280,74 @@ class AtCoderScraper:
         result = await self._client.execute(queries.RESOURCE_CONTESTS)
         return self._validate(_CONTESTS, result, "contests")
 
+    async def _fetch_problem_topics(
+        self,
+        problem: SolvedProblem,
+    ) -> tuple[list[str], bool]:
+        """Best-effort topic lookup for one solved problem, matched by problem_url.
+
+        Returns `(topics, ok)` where `ok=False` means the topics API errored or was
+        unavailable; callers leave `topics` empty and never fail the scrape.
+        """
+        fetcher = getattr(self._client, "fetch_topics_search", None)
+        if fetcher is None or not problem.problem_url:
+            return [], True
+        search = problem.problem_id or unquote(
+            urlparse(str(problem.problem_url)).path.rstrip("/").split("/")[-1]
+        )
+        if not search:
+            return [], True
+        try:
+            items = await fetcher(search, limit=queries.TOPICS_SEARCH_LIMIT)
+            return normalizer.extract_problem_topics(items, problem.problem_url), True
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "AtCoder topics lookup failed for %s: %s", search, exc
+            )
+            return [], False
+
+    async def _enrich_solved_topics(
+        self,
+        solved: list[SolvedProblem],
+        previous_solved: Iterable[SolvedProblem],
+    ) -> list[SolvedProblem]:
+        """Fill topics for newly solved problems or stored ones whose topics are empty."""
+        if not solved:
+            return solved
+        previous_by_key = {normalizer.solved_key(p): p for p in previous_solved}
+        enriched = list(solved)
+        pending_indices: list[int] = []
+
+        for index, problem in enumerate(solved):
+            old = previous_by_key.get(normalizer.solved_key(problem))
+            if old is not None and old.topics:
+                enriched[index] = problem.model_copy(update={"topics": list(old.topics)})
+            else:
+                pending_indices.append(index)
+
+        if not pending_indices:
+            return enriched
+
+        for start in range(0, len(pending_indices), _TOPICS_CONCURRENCY):
+            batch = pending_indices[start : start + _TOPICS_CONCURRENCY]
+            results = await asyncio.gather(
+                *(self._fetch_problem_topics(solved[i]) for i in batch)
+            )
+            any_ok = False
+            for index, (topics, ok) in zip(batch, results, strict=True):
+                if ok:
+                    any_ok = True
+                enriched[index] = enriched[index].model_copy(
+                    update={"topics": topics if ok else []}
+                )
+            if not any_ok:
+                logging.getLogger(__name__).warning(
+                    "AtCoder topics API unavailable; skipping remaining %d problem lookups.",
+                    len(pending_indices) - (start + len(batch)),
+                )
+                break
+        return enriched
+
     async def _fetch_submission_page(self, handle: str, from_second: int) -> list[ATSubmission]:
         result = await self._client.execute(
             queries.USER_SUBMISSIONS,
@@ -477,6 +550,13 @@ class AtCoderScraper:
             if submissions is not None
             else []
         )
+        if solved:
+            previous_solved = (
+                plan.previous.solved_problems
+                if plan.merge_previous and plan.previous is not None
+                else ()
+            )
+            solved = await self._enrich_solved_topics(solved, previous_solved)
         statistics = normalizer.normalize_statistics(submissions, solved, ac_rank, contest)
         normalized_submissions = (
             normalizer.normalize_submissions(submissions, problems_by_id)

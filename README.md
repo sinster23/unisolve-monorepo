@@ -121,7 +121,7 @@ Per-platform setup is in the [documentation](https://sinster23.github.io/unisolv
 
 UniSolve is an independent, community-maintained open-source project. It is **not** affiliated with, endorsed by, or sponsored by Codeforces, AtCoder, CodeChef, DMOJ, LeetCode, GeeksforGeeks, CSES, NeetCode, Naukri Code360, HackerRank, GitHub, or any other third-party platform. All product names, logos, and trademarks belong to their respective owners. Please review and comply with each platform's Terms of Service independently before connecting it.
 
-AtCoder data is provided by the community-run [AtCoder Problems](https://kenkoooo.com/atcoder/) API by [kenkoooo](https://github.com/kenkoooo); thanks to its authors and contributors. AtCoder Problems is not affiliated with AtCoder or UniSolve.
+AtCoder data is provided by the community-run [AtCoder Problems](https://kenkoooo.com/atcoder/) API by [kenkoooo](https://github.com/kenkoooo); thanks to its authors and contributors. AtCoder problem topic tags are provided by [atcoder_ai_tagged_problem](https://github.com/vlalit834/atcoder_ai_tagged_problem) by [vlalit834](https://github.com/vlalit834); thanks to the author. Neither service is affiliated with AtCoder or UniSolve.
 
 ## License
 

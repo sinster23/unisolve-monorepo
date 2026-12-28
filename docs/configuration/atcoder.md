@@ -6,11 +6,13 @@ nav_order: 11
 
 # AtCoder
 
-AtCoder only needs your username, with no password or token. UniSolve uses the public API of [AtCoder Problems](https://kenkoooo.com/atcoder/), the community-run service built by kenkoooo, for submission history, solved counts, problem metadata and contest data. AtCoder Problems is not affiliated with AtCoder or UniSolve.
+AtCoder only needs your username, with no password or token. UniSolve uses the public API of [AtCoder Problems](https://kenkoooo.com/atcoder/), the community-run service built by kenkoooo, for submission history, solved counts, problem metadata and contest data, and [AtCoder AI Tagged Problems](https://atcoder-ai-tagged-problem.vercel.app/) for AI-generated problem topic tags. Neither service is affiliated with AtCoder or UniSolve.
 
 ## Credits
 
 Thanks to [kenkoooo](https://github.com/kenkoooo) and the contributors to [AtCoder Problems](https://github.com/kenkoooo/AtCoderProblems) for providing the public API that makes this integration possible.
+
+Thanks to [vlalit834](https://github.com/vlalit834) for [atcoder_ai_tagged_problem](https://github.com/vlalit834/atcoder_ai_tagged_problem), which provides the public API used to look up AI-generated topic tags for AtCoder problems.
 
 ## What you need
 
@@ -30,7 +32,7 @@ Restart UniSolve after saving.
 
 ## What you will see
 
-- Your submissions and solved problems
+- Your submissions and solved problems, with AI-generated topic tags where available
 - Problems grouped by estimated difficulty, since AtCoder has no easy/medium/hard labels: up to 800 is easy, up to 1600 is medium, and higher is hard. Problems without an estimate are unclassified.
 - The number of contests you took part in
 - Your activity calendar and current streak, worked out from your submission times
