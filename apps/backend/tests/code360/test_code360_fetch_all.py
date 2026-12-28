@@ -22,8 +22,16 @@ import pytest
 from pydantic import SecretStr
 
 from app.config import Settings
-from app.models.common import CollectionStatus, Difficulty, Submission
-from app.scrapers.code360 import normalizer
+from app.models.common import (
+    CollectionStatus,
+    Difficulty,
+    FetchMetadata,
+    PlatformData,
+    PlatformStatistics,
+    SolvedProblem,
+    Submission,
+)
+from app.scrapers.code360 import normalizer, queries
 from app.scrapers.code360.client import Code360Client, Code360Config
 from app.scrapers.code360.exceptions import (
     AuthenticationError,
@@ -33,6 +41,7 @@ from app.scrapers.code360.exceptions import (
 from app.scrapers.code360.models import RawSubmission, SolvedEntry
 from app.scrapers.code360.queries import ProblemBundle
 from app.scrapers.code360.scraper import Code360Scraper
+from app.storage import SnapshotCorruptedError
 
 UTC = timezone.utc
 UUID = "uuid-1"
@@ -159,8 +168,24 @@ class FakeClient:
         raise AssertionError(f"unexpected URL {url}")
 
 
-def scraper_for(client: FakeClient) -> Code360Scraper:
-    return Code360Scraper(client=client, settings=None)
+class FakeStore:
+    def __init__(self, previous: PlatformData | None = None, *, corrupted: bool = False):
+        self.previous = previous
+        self.corrupted = corrupted
+        self.loaded: list[str] = []
+
+    async def load(self, platform: str) -> PlatformData | None:
+        self.loaded.append(platform)
+        if self.corrupted:
+            raise SnapshotCorruptedError("corrupt")
+        return self.previous
+
+    async def close(self) -> None:
+        pass
+
+
+def scraper_for(client: FakeClient, store: FakeStore | None = None) -> Code360Scraper:
+    return Code360Scraper(client=client, settings=None, store=store or FakeStore())
 
 
 async def test_fetch_all_maps_pages_problems_and_full_submission_history():
@@ -508,3 +533,85 @@ def _client_with(handler) -> Code360Client:
         _env_file=None,
     )
     return Code360Client(settings, transport=httpx.MockTransport(handler))
+
+
+async def test_subsequent_refresh_reports_collection_notes_from_previous_snapshot():
+    pages = {
+        1: solved_page(
+            [
+                solved_row(1, "One", "2026-07-18T14:42:45Z"),
+                solved_row(2, "Two", "2026-07-19T14:42:45Z"),
+            ],
+            1,
+            1,
+            2,
+        )
+    }
+    details = {1: detail_payload(10, 1), 2: detail_payload(20, 2)}
+    submissions = {
+        1: [submission_payload(101, 1, 10, 1723311466, score=100)],
+        2: [submission_payload(102, 2, 20, 1723397866, score=100)],
+    }
+    previous = PlatformData(
+        platform="code360",
+        username="Tester",
+        fetched_at=datetime(2026, 7, 18, 20, 0, tzinfo=UTC),  # 2026-07-19 01:30 IST
+        statistics=PlatformStatistics(),
+        solved_problems=[SolvedProblem(problem_id="1", title="One")],
+        recent_submissions=[Submission(submission_id="101", problem_id="1", problem_title="One", status="Correct")],
+        metadata=FetchMetadata(solved_problems_status=CollectionStatus.COMPLETE),
+    )
+    store = FakeStore(previous)
+
+    async with scraper_for(FakeClient(pages, details, submissions), store=store) as scraper:
+        data = await scraper.fetch_all()
+
+    assert store.loaded == ["code360"]
+    assert data.metadata.is_complete is True
+    assert data.metadata.warnings == ["full refresh: 1 newly solved problems since 2026-07-19 (1 new submissions)"]
+
+
+async def test_previous_snapshot_warnings_for_other_user_incomplete_and_corrupted():
+    pages = {1: solved_page([solved_row(1, "One", "2026-07-18T14:42:45Z")], 1, 1, 1)}
+    details = {1: detail_payload(10, 1)}
+    submissions = {1: [submission_payload(101, 1, 10, 1723311466, score=100)]}
+
+    other_user = PlatformData(
+        platform="code360",
+        username="OtherUser",
+        fetched_at=datetime(2026, 7, 18, 10, 0, tzinfo=UTC),
+        statistics=PlatformStatistics(),
+    )
+    async with scraper_for(FakeClient(pages, details, submissions), store=FakeStore(other_user)) as scraper:
+        data = await scraper.fetch_all()
+    assert any("stored snapshot belongs to 'OtherUser', not 'Tester'" in w for w in data.metadata.warnings)
+
+    incomplete = PlatformData(
+        platform="code360",
+        username="Tester",
+        fetched_at=datetime(2026, 7, 18, 10, 0, tzinfo=UTC),
+        statistics=PlatformStatistics(),
+        metadata=FetchMetadata(solved_problems_status=CollectionStatus.PARTIAL),
+    )
+    async with scraper_for(FakeClient(pages, details, submissions), store=FakeStore(incomplete)) as scraper:
+        data = await scraper.fetch_all()
+    assert any("previous snapshot was incomplete" in w for w in data.metadata.warnings)
+
+    async with scraper_for(FakeClient(pages, details, submissions), store=FakeStore(corrupted=True)) as scraper:
+        data = await scraper.fetch_all()
+    assert data.metadata.is_complete is True
+    assert data.metadata.warnings == []
+
+
+async def test_page_budget_truncation_marks_partial_and_warns(monkeypatch):
+    monkeypatch.setattr(queries, "MAX_PAGES", 1)
+    pages = {1: solved_page([solved_row(1, "One", "2026-07-18T14:42:45Z")], total_pages=3, page=1, total=1)}
+    details = {1: detail_payload(10, 1)}
+    submissions = {1: [submission_payload(101, 1, 10, 1723311466, score=100)]}
+
+    async with scraper_for(FakeClient(pages, details, submissions)) as scraper:
+        data = await scraper.fetch_all()
+
+    assert data.metadata.solved_problems_status is CollectionStatus.PARTIAL
+    assert "solved_problem_list" in data.metadata.failed_sections
+    assert "Stopped after 1 pages (page budget)." in data.metadata.warnings
