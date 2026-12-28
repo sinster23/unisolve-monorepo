@@ -77,10 +77,11 @@ async def fetch_solved_page(client: Code360Client, page: int) -> SolvedPage:
         raise ResponseParsingError("Unexpected Code360 solved problems shape.") from exc
 
 
-async def fetch_all_solved(client: Code360Client) -> tuple[list[SolvedEntry], int | None]:
-    """Every solved problem (deduped by offering), and the total the endpoint reports."""
+async def fetch_all_solved(client: Code360Client) -> tuple[list[SolvedEntry], int | None, bool]:
+    """Every solved problem (deduped by offering), expected total, and whether MAX_PAGES capped it."""
     first = await fetch_solved_page(client, 1)
     entries = list(first.problem_submissions)
+    truncated = bool(first.total_pages and first.total_pages > MAX_PAGES)
     total_pages = min(first.total_pages or 1, MAX_PAGES)
     for page in range(2, total_pages + 1):
         entries.extend((await fetch_solved_page(client, page)).problem_submissions)
@@ -92,7 +93,7 @@ async def fetch_all_solved(client: Code360Client) -> tuple[list[SolvedEntry], in
         if entry.offering_id not in seen:
             seen.add(entry.offering_id)
             unique.append(entry)
-    return unique, first.total_entries
+    return unique, first.total_entries, truncated
 
 
 async def fetch_problem_detail(client: Code360Client, offering_id: int) -> ProblemDetail:
