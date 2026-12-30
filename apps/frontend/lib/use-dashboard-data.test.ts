@@ -847,29 +847,39 @@ describe("useDashboardData Gist-first initial load & sync", () => {
   });
 
   it("24. a failing backend adapter keeps its previous data while others update", async () => {
-    seedProfile(profilePayload(["alpha", "beta"]));
-    seedPlatform("alpha", snapshot("alpha", expiredUpdatedAt(), 1));
-    seedPlatform("beta", snapshot("beta", expiredUpdatedAt(), 1));
-    fake.autoGist(() => jsonResponse({ files: {} }));
-    fake.autoRefresh((platform) =>
-      platform === "alpha"
-        ? jsonResponse({ detail: "upstream down" }, 502)
-        : refreshResponse(platform, snapshot(platform, newestUpdatedAt(), 2)),
-    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      seedProfile(profilePayload(["alpha", "beta"]));
+      seedPlatform("alpha", snapshot("alpha", expiredUpdatedAt(), 1));
+      seedPlatform("beta", snapshot("beta", expiredUpdatedAt(), 1));
+      fake.autoGist(() => jsonResponse({ files: {} }));
+      fake.autoRefresh((platform) =>
+        platform === "alpha"
+          ? jsonResponse({ detail: "upstream down" }, 502)
+          : refreshResponse(platform, snapshot(platform, newestUpdatedAt(), 2)),
+      );
 
-    const { result } = renderHarness();
-    await waitFor(() => expect(result.current.phase).toBe("finishing"));
-    act(() => result.current.finishLoading());
-    await waitFor(() => expect(result.current.phase).toBe("ready"));
-    const alphaBefore = result.current.states.alpha.snapshot;
+      const { result } = renderHarness();
+      await waitFor(() => expect(result.current.phase).toBe("finishing"));
+      act(() => result.current.finishLoading());
+      await waitFor(() => expect(result.current.phase).toBe("ready"));
+      const alphaBefore = result.current.states.alpha.snapshot;
 
-    await waitFor(() => expect(totalSolved(result, "beta")).toBe(2));
-    await waitFor(() => expect(result.current.states.alpha.error).not.toBeNull());
+      await waitFor(() => expect(totalSolved(result, "beta")).toBe(2));
+      expect(result.current.states.alpha.error).toBeNull();
 
-    expect(result.current.states.alpha.snapshot).toBe(alphaBefore);
-    expect(totalSolved(result, "alpha")).toBe(1);
-    expect(result.current.states.alpha.refreshing).toBe(false);
-    expect(result.current.states.beta.error).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await waitFor(() => expect(result.current.states.alpha.error).not.toBeNull());
+
+      expect(result.current.states.alpha.snapshot).toBe(alphaBefore);
+      expect(totalSolved(result, "alpha")).toBe(1);
+      expect(result.current.states.alpha.refreshing).toBe(false);
+      expect(result.current.states.beta.error).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("25. malformed gist JSON retains local data and does not crash", async () => {
@@ -1098,5 +1108,52 @@ describe("useDashboardData Gist-first initial load & sync", () => {
 
     vi.unstubAllEnvs();
     vi.resetModules();
+  });
+
+  it("cold-start fallback: keeps initial loadErrors when retry fails, removes platform if retry succeeds", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let alphaCalls = 0;
+      let betaCalls = 0;
+      fake.autoProfile(() => profilePayload(["alpha", "beta"], null));
+      fake.autoRefresh((platform) => {
+        if (platform === "alpha") {
+          alphaCalls += 1;
+          return alphaCalls === 1
+            ? jsonResponse({ detail: "temporary" }, 502)
+            : refreshResponse("alpha", snapshot("alpha", newestUpdatedAt(), 15));
+        }
+        betaCalls += 1;
+        return jsonResponse({ detail: `beta fail ${betaCalls}` }, 502);
+      });
+
+      const { result } = renderHarness();
+      await waitFor(() => expect(result.current.phase).toBe("finishing"));
+      expect(result.current.loadErrors).toEqual(["alpha", "beta"]);
+      act(() => result.current.finishLoading());
+      await waitFor(() => expect(result.current.phase).toBe("ready"));
+
+      const loadErrorsBeforeRetries = result.current.loadErrors;
+      expect(loadErrorsBeforeRetries).toEqual(["alpha", "beta"]);
+
+      // alpha retries first (5s) and succeeds -> removed from loadErrors.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await waitFor(() => expect(totalSolved(result, "alpha")).toBe(15));
+      expect(result.current.loadErrors).toEqual(["beta"]);
+      expect(result.current.states.alpha.error).toBeNull();
+
+      // beta retries 5s later and fails again -> loadErrors reference is unchanged, card error is set.
+      const loadErrorsAfterAlpha = result.current.loadErrors;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await waitFor(() => expect(result.current.states.beta.error).not.toBeNull());
+      expect(result.current.loadErrors).toBe(loadErrorsAfterAlpha);
+      expect(result.current.states.beta.refreshing).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
