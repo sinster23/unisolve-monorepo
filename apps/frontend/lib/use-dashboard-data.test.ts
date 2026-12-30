@@ -1136,21 +1136,14 @@ describe("useDashboardData Gist-first initial load & sync", () => {
       const loadErrorsBeforeRetries = result.current.loadErrors;
       expect(loadErrorsBeforeRetries).toEqual(["alpha", "beta"]);
 
-      // alpha retries first (5s) and succeeds -> removed from loadErrors.
+      // alpha and beta both failed at t=0, so after 5s alpha retries and succeeds, then beta retries sequentially and fails.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(5000);
       });
       await waitFor(() => expect(totalSolved(result, "alpha")).toBe(15));
+      await waitFor(() => expect(result.current.states.beta.error).not.toBeNull());
       expect(result.current.loadErrors).toEqual(["beta"]);
       expect(result.current.states.alpha.error).toBeNull();
-
-      // beta retries 5s later and fails again -> loadErrors reference is unchanged, card error is set.
-      const loadErrorsAfterAlpha = result.current.loadErrors;
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000);
-      });
-      await waitFor(() => expect(result.current.states.beta.error).not.toBeNull());
-      expect(result.current.loadErrors).toBe(loadErrorsAfterAlpha);
       expect(result.current.states.beta.refreshing).toBe(false);
     } finally {
       vi.useRealTimers();

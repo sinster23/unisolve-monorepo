@@ -63,11 +63,16 @@ export function parseRetryTimeoutSeconds(raw: string | undefined): number {
 const RETRY_TIMEOUT_SECONDS = parseRetryTimeoutSeconds(process.env.NEXT_PUBLIC_RETRY_TIMEOUT_SECONDS);
 const RETRY_TIMEOUT_MS = RETRY_TIMEOUT_SECONDS * 1000;
 
+interface RetryJob {
+  readyAt: number;
+  run: () => Promise<void>;
+}
+
 let activeInitial = 0;
 let draining = false;
 let drainTimer: ReturnType<typeof setTimeout> | null = null;
 let idleWaiters: Array<() => void> = [];
-const retryQueue: Array<() => Promise<void>> = [];
+const retryQueue: RetryJob[] = [];
 
 type InitialProbe = (failed: Promise<boolean>) => void;
 let initialProbe: InitialProbe | null = null;
@@ -116,11 +121,15 @@ async function drainRetryQueue(): Promise<void> {
   try {
     while (retryQueue.length > 0) {
       await waitForSettledIdleInitial();
-      if (retryQueue.length === 0) break;
-      await delay(RETRY_BACKOFF_MS);
-      await waitForSettledIdleInitial();
+      const next = retryQueue[0];
+      if (!next) break;
+      const remaining = next.readyAt - Date.now();
+      if (remaining > 0) {
+        await delay(remaining);
+        await waitForSettledIdleInitial();
+      }
       const job = retryQueue.shift();
-      if (job) await job();
+      if (job) await job.run();
     }
   } finally {
     draining = false;
@@ -141,8 +150,12 @@ function retryInit(init?: RequestInit): RequestInit | undefined {
 }
 
 function enqueueRetry<T>(path: string, init?: RequestInit): Promise<T> {
+  const readyAt = Date.now() + RETRY_BACKOFF_MS;
   return new Promise<T>((resolve, reject) => {
-    retryQueue.push(() => sendRequest<T>(path, retryInit(init)).then(resolve, reject));
+    retryQueue.push({
+      readyAt,
+      run: () => sendRequest<T>(path, retryInit(init)).then(resolve, reject),
+    });
     scheduleDrain();
   });
 }
