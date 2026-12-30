@@ -98,7 +98,7 @@ The frontend is a Next.js app with static export, written in TypeScript. It has 
 - In Recent Activity and Submissions rows, it downloads each platform's base SVG once, caches it in memory and `localStorage` (`lib/svg-cache.ts`), and renders it monochrome with a CSS mask (`--sk-ink`) so theme and light/dark switches never re-fetch; missing URLs and failed fetches fall back to the platform's initial letter.
 - It reads the snapshots from the Gist straight from GitHub, without a token, and keeps a copy in the browser's storage so the page loads fast.
 - It calls `POST /api/refresh/{platform}` when a refresh is needed, through a small queue (`lib/refresh-queue.ts`).
-- Failed backend requests (`lib/api.ts`) are retried once sequentially with a 5s backoff after active initial requests finish, using a 300s timeout (`NEXT_PUBLIC_RETRY_TIMEOUT_SECONDS`) without holding pool slots or blocking initial rendering.
+- Failed backend requests (`lib/api.ts`) are retried once sequentially after active initial requests finish, enforcing a minimum 5s backoff from failure and a 300s retry timeout (`NEXT_PUBLIC_RETRY_TIMEOUT_SECONDS`) without holding pool slots or blocking initial rendering.
 - The Unified tab and the analytics are worked out in the browser from the snapshots (`lib/unified-*.ts`).
 
 ### Styles and themes

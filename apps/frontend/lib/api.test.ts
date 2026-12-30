@@ -121,24 +121,14 @@ describe("api request retry & burst queue", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(events).toEqual(["start:p1#1", "start:p2#1", "start:p3#1"]);
 
-    // Finish the burst (p3 completes): the pool itself resolves right away without waiting for retries.
+    // Finish the burst (p3 completes at 10s): the pool resolves right away without waiting for retries.
+    // p1 and p2 both failed at t=0, so their 5s backoffs already expired -> p1 retries immediately,
+    // and p2 runs sequentially immediately after p1 finishes (no extra 5s wait).
     p3Gate.resolve(jsonResponse(refreshPayload("p3")));
     await pool;
     expect(outcomes).toEqual({ p3: "p3" });
 
-    // p1 retries after 5s, then p2 retries 5s after p1.
-    await vi.advanceTimersByTimeAsync(4999);
-    expect(events).toEqual(["start:p1#1", "start:p2#1", "start:p3#1"]);
-
-    await vi.advanceTimersByTimeAsync(1);
-    expect(events).toEqual(["start:p1#1", "start:p2#1", "start:p3#1", "start:p1#2"]);
-    expect(outcomes.p1).toBe("p1");
-    expect(outcomes.p2).toBeUndefined();
-
-    await vi.advanceTimersByTimeAsync(4999);
-    expect(events).toEqual(["start:p1#1", "start:p2#1", "start:p3#1", "start:p1#2"]);
-
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(0);
     expect(events).toEqual([
       "start:p1#1",
       "start:p2#1",
@@ -147,6 +137,268 @@ describe("api request retry & burst queue", () => {
       "start:p2#2",
     ]);
     expect(outcomes).toEqual({ p1: "p1", p2: "p2", p3: "p3" });
+  });
+
+  it("Example 1: dispatches retry immediately at 8s when backoff expired at 7s before initial burst finished", async () => {
+    const events: Array<{ event: string; at: number }> = [];
+    const gates = { a: deferred<Response>(), b: deferred<Response>() };
+    let aCalls = 0;
+
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const name = String(input).split("/").pop() as "a" | "b";
+      if (name === "a") {
+        aCalls += 1;
+        events.push({ event: `a#${aCalls}`, at: Date.now() });
+        return aCalls === 1 ? gates.a.promise : jsonResponse(refreshPayload("a"));
+      }
+      events.push({ event: "b#1", at: Date.now() });
+      return gates.b.promise;
+    });
+
+    const t0 = Date.now();
+    const aPromise = loadPlatform("a");
+    const bPromise = loadPlatform("b");
+
+    // A fails at t=2s (readyAt = 7s); B stays in flight until t=8s.
+    await vi.advanceTimersByTimeAsync(2000);
+    gates.a.resolve(jsonResponse({ detail: "fail" }, 502));
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(events.map((e) => e.event)).toEqual(["a#1", "b#1"]);
+
+    // B finishes at t=8s -> A retries immediately at t=8s (not 8s + 5s).
+    gates.b.resolve(jsonResponse(refreshPayload("b")));
+    await bPromise;
+    await vi.advanceTimersByTimeAsync(0);
+    await aPromise;
+
+    expect(events.map((e) => [e.event, e.at - t0])).toEqual([
+      ["a#1", 0],
+      ["b#1", 0],
+      ["a#2", 8000],
+    ]);
+  });
+
+  it("Example 2: waits only the remaining 3s backoff when initial requests finish at 4s after A failed at 2s", async () => {
+    const events: Array<{ event: string; at: number }> = [];
+    const gates = { a: deferred<Response>(), b: deferred<Response>() };
+    let aCalls = 0;
+
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const name = String(input).split("/").pop() as "a" | "b";
+      if (name === "a") {
+        aCalls += 1;
+        events.push({ event: `a#${aCalls}`, at: Date.now() });
+        return aCalls === 1 ? gates.a.promise : jsonResponse(refreshPayload("a"));
+      }
+      events.push({ event: "b#1", at: Date.now() });
+      return gates.b.promise;
+    });
+
+    const t0 = Date.now();
+    const aPromise = loadPlatform("a");
+    const bPromise = loadPlatform("b");
+
+    await vi.advanceTimersByTimeAsync(2000);
+    gates.a.resolve(jsonResponse({ detail: "fail" }, 502));
+    await vi.advanceTimersByTimeAsync(2000);
+    gates.b.resolve(jsonResponse(refreshPayload("b")));
+    await bPromise;
+
+    // At 6999ms (1ms before 7s), A has not retried yet.
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(events.map((e) => e.event)).toEqual(["a#1", "b#1"]);
+
+    // At 7000ms (2s + 5s), A retries.
+    await vi.advanceTimersByTimeAsync(1);
+    await aPromise;
+    expect(events.map((e) => [e.event, e.at - t0])).toEqual([
+      ["a#1", 0],
+      ["b#1", 0],
+      ["a#2", 7000],
+    ]);
+  });
+
+  it("Example 3 & sequential guard: second ready retry waits until first executing retry completes, and later backoff is preserved", async () => {
+    const retryGates = { a: deferred<Response>(), b: deferred<Response>() };
+    const initialGates = { a: deferred<Response>(), b: deferred<Response>(), c: deferred<Response>() };
+    const counts: Record<string, number> = {};
+    let activeRetries = 0;
+    let maxActiveRetries = 0;
+    const events: string[] = [];
+
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const name = String(input).split("/").pop() as "a" | "b" | "c";
+      counts[name] = (counts[name] ?? 0) + 1;
+      const attempt = counts[name];
+      events.push(`${name}#${attempt}`);
+      if (attempt === 1) return initialGates[name].promise;
+
+      activeRetries += 1;
+      maxActiveRetries = Math.max(maxActiveRetries, activeRetries);
+      try {
+        return await retryGates[name as "a" | "b"].promise;
+      } finally {
+        activeRetries -= 1;
+      }
+    });
+
+    const pA = loadPlatform("a");
+    const pB = loadPlatform("b");
+    const pC = loadPlatform("c");
+
+    // A fails at t=2s, B fails at t=3s, C finishes at t=8s.
+    await vi.advanceTimersByTimeAsync(2000);
+    initialGates.a.resolve(jsonResponse({ detail: "fail a" }, 502));
+    await vi.advanceTimersByTimeAsync(1000);
+    initialGates.b.resolve(jsonResponse({ detail: "fail b" }, 502));
+    await vi.advanceTimersByTimeAsync(5000);
+    initialGates.c.resolve(jsonResponse(refreshPayload("c")));
+    await pC;
+
+    // At t=8s, A retries immediately while B (also ready since 8s) must wait.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual(["a#1", "b#1", "c#1", "a#2"]);
+    expect(activeRetries).toBe(1);
+
+    // Even after 2s with A's retry still in flight, B has not started.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(events).toEqual(["a#1", "b#1", "c#1", "a#2"]);
+
+    // Once A's retry completes, B retries immediately without waiting another 5s.
+    retryGates.a.resolve(jsonResponse(refreshPayload("a")));
+    await pA;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual(["a#1", "b#1", "c#1", "a#2", "b#2"]);
+    expect(maxActiveRetries).toBe(1);
+
+    retryGates.b.resolve(jsonResponse(refreshPayload("b")));
+    await pB;
+
+    // Also verify staggered remaining backoff: X fails at 0s, Y fails at 3s, both backoffs un-expired at 3s -> X at 5s, Y at 8s.
+    counts.x = 0;
+    counts.y = 0;
+    const xInit = deferred<Response>();
+    const yInit = deferred<Response>();
+    const staggered: Array<{ event: string; at: number }> = [];
+    const base = Date.now();
+
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const name = String(input).split("/").pop() as "x" | "y";
+      counts[name] = (counts[name] ?? 0) + 1;
+      const attempt = counts[name];
+      staggered.push({ event: `${name}#${attempt}`, at: Date.now() - base });
+      if (attempt === 1) return name === "x" ? xInit.promise : yInit.promise;
+      return jsonResponse(refreshPayload(name));
+    });
+
+    const px = loadPlatform("x");
+    const py = loadPlatform("y");
+    xInit.resolve(jsonResponse({ detail: "fail x" }, 502));
+    await vi.advanceTimersByTimeAsync(3000);
+    yInit.resolve(jsonResponse({ detail: "fail y" }, 502));
+
+    await vi.advanceTimersByTimeAsync(2000);
+    await px;
+    expect(staggered).toEqual([
+      { event: "x#1", at: 0 },
+      { event: "y#1", at: 0 },
+      { event: "x#2", at: 5000 },
+    ]);
+
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(staggered).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await py;
+    expect(staggered).toEqual([
+      { event: "x#1", at: 0 },
+      { event: "y#1", at: 0 },
+      { event: "x#2", at: 5000 },
+      { event: "y#2", at: 8000 },
+    ]);
+  });
+
+  it("handles all initial requests failing (and a failing retry) without blocking pool or running concurrent retries", async () => {
+    const counts: Record<string, number> = {};
+    const events: string[] = [];
+
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const name = String(input).split("/").pop() as string;
+      counts[name] = (counts[name] ?? 0) + 1;
+      events.push(`${name}#${counts[name]}`);
+      if (name === "b" && counts[name] === 2) {
+        return jsonResponse({ detail: "still broken" }, 502);
+      }
+      if (counts[name] === 1) return jsonResponse({ detail: "fail" }, 502);
+      return jsonResponse(refreshPayload(name));
+    });
+
+    const results: Record<string, string> = {};
+    const pool = runWithConcurrency(
+      ["a", "b", "c"].map((name) => () =>
+        runInitialStep(async () => {
+          try {
+            const res = await loadPlatform(name);
+            results[name] = res.response.platform;
+          } catch (err) {
+            results[name] = `err:${ApiError.from(err).status}`;
+          }
+        }),
+      ),
+      2,
+    );
+
+    await vi.advanceTimersByTimeAsync(0);
+    await pool;
+    expect(events).toEqual(["a#1", "b#1", "c#1"]);
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(events).toEqual(["a#1", "b#1", "c#1", "a#2", "b#2", "c#2"]);
+    expect(results).toEqual({ a: "a", b: "err:502", c: "c" });
+
+    // Confirm no extra retry for b.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(events).toEqual(["a#1", "b#1", "c#1", "a#2", "b#2", "c#2"]);
+  });
+
+  it("lets new initial requests start during backoff or active retry and pauses subsequent retries until idle", async () => {
+    const events: string[] = [];
+    const retryAGate = deferred<Response>();
+    const newInitialGate = deferred<Response>();
+    const counts: Record<string, number> = {};
+
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const name = String(input).split("/").pop() as string;
+      counts[name] = (counts[name] ?? 0) + 1;
+      events.push(`${name}#${counts[name]}`);
+      if (counts[name] === 1 && (name === "a" || name === "b")) {
+        return jsonResponse({ detail: "fail" }, 502);
+      }
+      if (name === "a") return retryAGate.promise;
+      if (name === "fresh") return newInitialGate.promise;
+      return jsonResponse(refreshPayload(name));
+    });
+
+    const pA = loadPlatform("a");
+    const pB = loadPlatform("b");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(events).toEqual(["a#1", "b#1", "a#2"]);
+
+    // While a#2 is still executing, a new initial request starts immediately.
+    const pFresh = loadPlatform("fresh");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual(["a#1", "b#1", "a#2", "fresh#1"]);
+
+    // a#2 finishes while fresh#1 is still in flight -> b#2 must wait until fresh#1 completes.
+    retryAGate.resolve(jsonResponse(refreshPayload("a")));
+    await pA;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual(["a#1", "b#1", "a#2", "fresh#1"]);
+
+    newInitialGate.resolve(jsonResponse(refreshPayload("fresh")));
+    await pFresh;
+    await vi.advanceTimersByTimeAsync(0);
+    await pB;
+    expect(events).toEqual(["a#1", "b#1", "a#2", "fresh#1", "b#2"]);
   });
 
   it("Finding 1: applies 300s default AbortSignal.timeout only on retry and honors NEXT_PUBLIC_RETRY_TIMEOUT_SECONDS", async () => {
