@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, getProfile, loadPlatform, type ProfileResult } from "./api";
+import { ApiError, getProfile, loadPlatform, runInitialStep, type ProfileResult } from "./api";
 import { CACHE_TTL_MS } from "./cache-config";
 import { fetchGistContents, GistSyncError } from "./gist-sync";
 import { normalizeOwner } from "./owner";
@@ -347,10 +347,12 @@ export function useDashboardData(): DashboardData {
     async (names: string[], run: number, isCurrent: () => boolean) => {
       if (names.length === 0) return;
       await runWithConcurrency(
-        names.map((name) => async () => {
-          if (!isCurrent()) return;
-          await refreshForRun(name, run);
-        }),
+        names.map((name) => () =>
+          runInitialStep(async () => {
+            if (!isCurrent()) return;
+            await refreshForRun(name, run);
+          }),
+        ),
         SYNC_CONCURRENCY,
       );
     },
@@ -483,34 +485,51 @@ export function useDashboardData(): DashboardData {
 
     await runWithConcurrency(
       targetNames.map((name) => async () => {
-        if (!isCurrent()) return;
-        try {
-          const result = await loadPlatform(name);
-          if (!isCurrent()) return;
-
-          applySnapshot(name, result.snapshot, result.fileUrl, {
-            allowEqual: true,
-            status: result.response.status,
-            reason: result.response.reason,
-            clearRefreshing: true,
-          });
-        } catch (error) {
-          if (!isCurrent()) return;
-          failedPlatforms.push(name);
-          const failure = ApiError.from(error);
+        let settled = false;
+        await runInitialStep(async () => {
+          if (!isCurrent()) {
+            settled = true;
+            return;
+          }
           setStates((prev) => ({
             ...prev,
-            [name]: { ...(prev[name] ?? EMPTY_STATE), refreshing: false, error: failure },
+            [name]: { ...(prev[name] ?? EMPTY_STATE), refreshing: true, error: null },
           }));
-        } finally {
-          if (isCurrent()) {
-            done += 1;
-            setProgress({
-              done,
-              total: targetNames.length,
-              fraction: PROFILE_SHARE + (1 - PROFILE_SHARE) * (done / targetNames.length),
+          try {
+            const result = await loadPlatform(name);
+            settled = true;
+            if (!isCurrent()) return;
+
+            applySnapshot(name, result.snapshot, result.fileUrl, {
+              allowEqual: true,
+              status: result.response.status,
+              reason: result.response.reason,
+              clearRefreshing: true,
             });
+            setLoadErrors((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : prev));
+          } catch (error) {
+            settled = true;
+            if (!isCurrent()) return;
+            if (!failedPlatforms.includes(name)) failedPlatforms.push(name);
+            const failure = ApiError.from(error);
+            setStates((prev) => ({
+              ...prev,
+              [name]: { ...(prev[name] ?? EMPTY_STATE), refreshing: false, error: failure },
+            }));
+          } finally {
+            if (isCurrent()) {
+              done += 1;
+              setProgress({
+                done,
+                total: targetNames.length,
+                fraction: PROFILE_SHARE + (1 - PROFILE_SHARE) * (done / targetNames.length),
+              });
+            }
           }
+        });
+        // Initial attempt failed and is queued for retry: keep it in the initial error toast.
+        if (!settled && isCurrent() && !failedPlatforms.includes(name)) {
+          failedPlatforms.push(name);
         }
       }),
       SYNC_CONCURRENCY,

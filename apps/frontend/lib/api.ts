@@ -48,12 +48,125 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+const RETRY_BACKOFF_MS = 5000;
+export const DEFAULT_RETRY_TIMEOUT_SECONDS = 300;
+
+export function parseRetryTimeoutSeconds(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_RETRY_TIMEOUT_SECONDS;
+
+  const seconds = Number(raw);
+  if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_RETRY_TIMEOUT_SECONDS;
+
+  return seconds;
+}
+
+const RETRY_TIMEOUT_SECONDS = parseRetryTimeoutSeconds(process.env.NEXT_PUBLIC_RETRY_TIMEOUT_SECONDS);
+const RETRY_TIMEOUT_MS = RETRY_TIMEOUT_SECONDS * 1000;
+
+let activeInitial = 0;
+let draining = false;
+let drainTimer: ReturnType<typeof setTimeout> | null = null;
+let idleWaiters: Array<() => void> = [];
+const retryQueue: Array<() => Promise<void>> = [];
+
+type InitialProbe = (failed: Promise<boolean>) => void;
+let initialProbe: InitialProbe | null = null;
+const initialFailedByPromise = new WeakMap<Promise<unknown>, Promise<boolean>>();
+
+function notifyIdleIfReady(): void {
+  if (activeInitial > 0) return;
+  if (idleWaiters.length > 0) {
+    const waiters = idleWaiters;
+    idleWaiters = [];
+    for (const wake of waiters) wake();
+  }
+  scheduleDrain();
+}
+
+function waitForIdleInitial(): Promise<void> {
+  if (activeInitial === 0) return Promise.resolve();
+  return new Promise((resolve) => idleWaiters.push(resolve));
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForSettledIdleInitial(): Promise<void> {
+  while (activeInitial > 0) {
+    await waitForIdleInitial();
+    // Yield a macrotask so workers whose initial request just settled can dispatch their next task.
+    await delay(0);
+  }
+}
+
+function scheduleDrain(): void {
+  if (draining || retryQueue.length === 0 || activeInitial > 0 || drainTimer !== null) return;
+  // Yield one macrotask so concurrent pools can dispatch any waiting initial request before retries start.
+  drainTimer = setTimeout(() => {
+    drainTimer = null;
+    if (activeInitial === 0 && retryQueue.length > 0 && !draining) {
+      void drainRetryQueue();
+    }
+  }, 0);
+}
+
+async function drainRetryQueue(): Promise<void> {
+  draining = true;
+  try {
+    while (retryQueue.length > 0) {
+      await waitForSettledIdleInitial();
+      if (retryQueue.length === 0) break;
+      await delay(RETRY_BACKOFF_MS);
+      await waitForSettledIdleInitial();
+      const job = retryQueue.shift();
+      if (job) await job();
+    }
+  } finally {
+    draining = false;
+    if (retryQueue.length > 0) scheduleDrain();
+  }
+}
+
+function retryInit(init?: RequestInit): RequestInit | undefined {
+  if (typeof AbortSignal === "undefined" || typeof AbortSignal.timeout !== "function") {
+    return init;
+  }
+  const timeoutSignal = AbortSignal.timeout(RETRY_TIMEOUT_MS);
+  const signal =
+    init?.signal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([init.signal, timeoutSignal])
+      : timeoutSignal;
+  return { ...init, signal };
+}
+
+function enqueueRetry<T>(path: string, init?: RequestInit): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    retryQueue.push(() => sendRequest<T>(path, retryInit(init)).then(resolve, reject));
+    scheduleDrain();
+  });
+}
+
+function isTimeoutError(error: unknown, signal?: AbortSignal | null): boolean {
+  const nameOf = (value: unknown) =>
+    typeof value === "object" && value !== null ? (value as { name?: unknown }).name : undefined;
+  return (
+    nameOf(error) === "TimeoutError" ||
+    (signal?.aborted === true && nameOf(signal.reason) === "TimeoutError")
+  );
+}
+
+function timeoutApiError(): ApiError {
+  return new ApiError(504, `Request timed out after ${RETRY_TIMEOUT_SECONDS}s.`);
+}
+
+async function sendRequest<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
 
   try {
     response = await fetch(`${API_BASE}${path}`, init);
-  } catch {
+  } catch (error) {
+    if (isTimeoutError(error, init?.signal)) throw timeoutApiError();
     throw new ApiError(0, `Cannot reach the backend at ${API_BASE || "this origin"}.`);
   }
 
@@ -70,7 +183,66 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(response.status, detail);
   }
 
-  return (await response.json()) as T;
+  try {
+    return (await response.json()) as T;
+  } catch (error) {
+    if (isTimeoutError(error, init?.signal)) throw timeoutApiError();
+    throw error;
+  }
+}
+
+function request<T>(path: string, init?: RequestInit): Promise<T> {
+  activeInitial += 1;
+  const initial = sendRequest<T>(path, init);
+  const initialFailed = initial.then(
+    () => false,
+    () => true,
+  );
+
+  if (initialProbe) {
+    initialProbe(initialFailed);
+  }
+
+  const pending = initial.then(
+    (value) => {
+      activeInitial -= 1;
+      notifyIdleIfReady();
+      return value;
+    },
+    () => {
+      const retried = enqueueRetry<T>(path, init);
+      activeInitial -= 1;
+      notifyIdleIfReady();
+      return retried;
+    },
+  );
+  initialFailedByPromise.set(pending, initialFailed);
+  return pending;
+}
+
+/**
+ * Runs `fn` and resolves once its captured initial `request()` attempts settle
+ * if any failed into the retry queue; on initial success (or when none were
+ * captured), waits for `fn` to finish.
+ */
+export async function runInitialStep(fn: () => Promise<void>): Promise<void> {
+  const probes: Array<Promise<boolean>> = [];
+  const prev = initialProbe;
+  initialProbe = (p) => probes.push(p);
+  let full: Promise<void>;
+  try {
+    full = fn();
+  } finally {
+    initialProbe = prev;
+  }
+
+  full.catch(() => {});
+
+  if (probes.length === 0) return full;
+
+  const outcomes = await Promise.all(probes);
+  if (outcomes.some(Boolean)) return;
+  return full;
 }
 
 // --- Profile ---------------------------------------------------------------
@@ -127,12 +299,17 @@ export function loadPlatform(platform: string): Promise<PlatformSnapshotResult> 
   const key = platform.trim().toLowerCase();
 
   const existing = snapshotInflight.get(key);
-  if (existing) return existing;
+  if (existing) {
+    const initialFailed = initialFailedByPromise.get(existing);
+    if (initialFailed && initialProbe) initialProbe(initialFailed);
+    return existing;
+  }
 
-  const pending = request<RefreshResponse>(
+  const req = request<RefreshResponse>(
     `/api/refresh/${encodeURIComponent(platform)}`,
     { method: "POST" },
-  )
+  );
+  const pending = req
     .then((response) => ({
       response,
       snapshot: response.snapshot,
@@ -142,6 +319,8 @@ export function loadPlatform(platform: string): Promise<PlatformSnapshotResult> 
       snapshotInflight.delete(key);
     });
 
+  const initialFailed = initialFailedByPromise.get(req);
+  if (initialFailed) initialFailedByPromise.set(pending, initialFailed);
   snapshotInflight.set(key, pending);
   return pending;
 }
