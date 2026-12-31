@@ -1,4 +1,4 @@
-# Developer Profile Aggregator
+# Unisolve - Developer Profile Aggregator
 
 An open-source, self-hostable dashboard that aggregates your coding statistics from Codeforces, AtCoder, CodeChef, DMOJ, LeetCode, GeeksforGeeks, NeetCode, CSES, Naukri Code360 and HackerRank, and saves them in a GitHub Gist.
 
