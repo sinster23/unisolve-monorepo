@@ -177,28 +177,31 @@ export function SubmissionBubbleCalendar({
   // with a gap between blocks so every dot clearly belongs to the label above it. A week
   // that spans two months is drawn in both blocks, each holding only its own days.
   const todayMs = Math.floor(Date.now() / DAY_MS) * DAY_MS;
-  const endMs = Math.min(Date.UTC(year, 11, 31), todayMs);
+  const lastDayMs = Date.parse(`${yearDays[yearDays.length - 1].date}T00:00:00Z`);
+  const endMs = Math.min(Date.UTC(year, 11, 31), Math.max(todayMs, lastDayMs));
 
   const placed: PlacedDay[] = [];
   const monthLabels: Array<{ label: string; x: number }> = [];
   let cursorX = LEFT;
   for (let month = 0; month < 12; month += 1) {
     const monthStartMs = Date.UTC(year, month, 1);
-    if (monthStartMs > endMs) break;
-    const monthEndMs = Math.min(Date.UTC(year, month + 1, 0), endMs);
+    const fullMonthEndMs = Date.UTC(year, month + 1, 0);
     const firstSunday = utcSunday.floor(new Date(monthStartMs));
-    const columns = utcSunday.count(firstSunday, new Date(monthEndMs)) + 1;
+    const columns = utcSunday.count(firstSunday, new Date(fullMonthEndMs)) + 1;
 
-    monthLabels.push({ label: MONTHS[month], x: cursorX });
-    for (let ms = monthStartMs; ms <= monthEndMs; ms += DAY_MS) {
-      const date = new Date(ms);
-      const key = isoDay(ms);
-      placed.push({
-        date: key,
-        x: cursorX + utcSunday.count(firstSunday, date) * PITCH + PITCH / 2,
-        y: TOP + date.getUTCDay() * PITCH + PITCH / 2,
-        cell: byDate.get(key),
-      });
+    if (monthStartMs <= endMs) {
+      const monthEndMs = Math.min(fullMonthEndMs, endMs);
+      monthLabels.push({ label: MONTHS[month], x: cursorX });
+      for (let ms = monthStartMs; ms <= monthEndMs; ms += DAY_MS) {
+        const date = new Date(ms);
+        const key = isoDay(ms);
+        placed.push({
+          date: key,
+          x: cursorX + utcSunday.count(firstSunday, date) * PITCH + PITCH / 2,
+          y: TOP + date.getUTCDay() * PITCH + PITCH / 2,
+          cell: byDate.get(key),
+        });
+      }
     }
     cursorX += columns * PITCH + MONTH_GAP;
   }
